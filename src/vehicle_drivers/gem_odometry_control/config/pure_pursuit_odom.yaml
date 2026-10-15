@@ -1,0 +1,21 @@
+pure_pursuit_odom:
+  ros__parameters:
+    rate_hz: 20
+    look_ahead: 5.0
+    wheelbase: 2.57          # 1.75 for e2
+    desired_speed: 2.0
+    max_accel: 0.5
+    odom_topic: '/odometry/filtered'
+    waypoints_file: 'track_odom.csv'
+    kick_start_accel: 0.3
+    kick_start_duration: 1.0
+    kick_start_speed_threshold: 0.15
+    pid:
+      kp: 0.6
+      ki: 0.0
+      kd: 0.1
+      wg: 10.0
+    filter:
+      cutoff: 1.2
+      fs: 30.0
+      order: 4.0
