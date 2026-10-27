@@ -1,0 +1,20 @@
+lane_detection:
+  ros__parameters:
+    image_topic: /zed/zed_node/rgb/image_rect_color
+    # "classical" (white-paint threshold, no training needed) or "enet" (SimpleENet from MP1)
+    detector: classical
+    # default: models/simple_enet_sim_gray.pth from the package share dir
+    # model_path: /path/to/simple_enet_rgb_track.pth
+    # 1 for the MP1 sim-trained grayscale weights, 3 after retraining on track frames in RGB
+    model_in_channels: 1
+    frame_id: base_link
+    # tape-measured prior (m); refined online when both lines are visible (track_run_1: ~3.1-3.2 m)
+    lane_width: 3.5
+    lane_width_alpha: 0.05
+    smoothing: 5
+    max_misses: 10
+    waypoint_spacing: 0.5
+    # BEV starts 3 m ahead of base_footprint (ground closer than ~2.8 m is not visible)
+    min_ahead: 3.0
+    max_ahead: 10.0
+    publish_debug: true
