@@ -1,0 +1,29 @@
+stop_logic:
+  ros__parameters:
+    rate_hz: 20.0
+    detections_topic: /perception/obstacles
+    # Offline starting values; calibrate with measured braking and detector logs.
+    cruise_speed_mps: 1.0
+    resume_accel_mps2: 0.3
+    decel_mps2: 0.8
+    confidence_threshold: 0.5
+    detection_range_m: 15.0
+    # Sign range is only a proxy for a stopping location; no stop-line model exists.
+    stop_standoff_m: 3.0
+    stop_tolerance_m: 0.25
+    stopped_speed_mps: 0.05
+    stopped_confirm_s: 0.3
+    sign_hold_s: 3.0
+    sign_confirm_k: 3
+    sign_confirm_n: 5
+    sign_cooldown_s: 5.0
+    sign_absent_s: 2.0
+    # Once a pedestrian encounter starts, wait for two separate tracked crossings.
+    # At a sign stop, relevant people waiting beside the path also start the wait.
+    # With no relevant pedestrians, only the normal sign hold is required.
+    required_pedestrians: 2
+    ped_exit_frames: 3
+    ped_exit_confirm_s: 0.3
+    corridor_clear_s: 0.7
+    input_timeout_s: 0.5
+    future_tolerance_s: 0.05
