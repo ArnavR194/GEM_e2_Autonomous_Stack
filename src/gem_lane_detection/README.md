@@ -66,12 +66,46 @@ Load it with `model_in_channels: 1`.
 ## Retraining on the real track
 
 ```bash
+# 1. frames from each bag (every 10th frame ~ 3 per second)
 python3 scripts/extract_bag_frames.py ../../ros_bags/track_run_1 --out data/track --every 10
-# fix masks in data/track/masks by hand (delete any that are wrong); classical pseudo-labels are a starting point
-python3 scripts/train.py --data data/track --out data/checkpoints
-cp data/checkpoints/best.pth models/simple_enet_rgb_track.pth
-# then set model_path and model_in_channels: 3 in config/lane_detection.yaml
+# 2. auto-label (MP1 relabel.py, adapted to real lighting)
+python3 scripts/relabel.py --dataset_path data/track
+# 3. fix labels by hand: paint/erase with the mouse, x rejects a frame (needs GUI opencv-python)
+python3 scripts/review_masks.py --dataset_path data/track
+# 4. train: grayscale fine-tuned from the MP1 sim weights
+python3 scripts/train.py --data data/track --reviewed-only \
+    --in-channels 1 --init models/simple_enet_sim_gray.pth --out data/checkpoints
+cp data/checkpoints/best.pth models/simple_enet_gray_track.pth
+# 5. set model_path (and model_in_channels) in config/lane_detection.yaml, then compare end to end:
+python3 scripts/run_on_bag.py ../../ros_bags/track_run_1 --out /tmp/enet --detector enet \
+    --model models/simple_enet_gray_track.pth --in-channels 1
 ```
+
+**Why MP1's labelling had to change:** MP1 thresholded white as V ≥ 190, S ≤ 40 in HSV. On the
+real track the paint's median V is about 181, and the brightest 10% of the concrete is V ≥ 154. No
+global threshold separates the two. `relabel.py` keeps MP1's steps (white threshold → horizon cut →
+speckle removal) but asks whether a pixel is brighter than the road around it. It then keeps only
+long, thin blobs and drops anything next to orange or red (cone bands, barrier tape) and the hood
+rows. What it still gets wrong is mostly building bases, curbs and pavement-pad edges near the
+horizon. Fix those in `review_masks.py`.
+
+**Augmentation** (`dataset.augment_pair`, training split only):
+
+| transform | models |
+|---|---|
+| horizontal flip, small zoom/shift/roll (mask moves with it) | car off-centre, pitch from braking, bumps |
+| brightness, contrast, gamma, colour cast | sun vs. shade, ZED auto-exposure |
+| random shadow polygons | buildings, trees, the car's own shadow |
+| radial glare | low sun washing out paint |
+| Gaussian noise, defocus / motion blur | sensor noise, turning at speed |
+| cutout boxes (mask unchanged) | pedestrians or cones over a line: forces use of context |
+
+**Dropout:** SimpleENet already has ENet's spatial dropout (0.01 in stage 1, 0.1 after).
+`--dropout` sets the later value. Raise it to 0.2–0.3 if train IoU climbs while val IoU stalls.
+
+**Validation** is split in blocks of 10 consecutive frames, not randomly. Neighbouring frames are
+near-duplicates, so a random split (as in MP1) makes val scores look better than they are.
+`best.pth` is chosen by val lane IoU.
 
 ## Regenerating the BEV config
 

@@ -8,7 +8,10 @@ does not separate paint from road. Instead:
   2. low chroma (max - min of B, G, R): paint is white, cones / grass / dumpsters are coloured.
      (HLS saturation is not used: it blows up for bright pixels, so sky-lit bluish-white paint
      reads as S ~ 90 while its chroma is only ~30.)
-  3. horizontal Sobel: keep only pixels near a strong left/right edge (removes blotchy patches)
+  3. Sobel gradient magnitude: keep only pixels near a strong edge (removes blotchy patches)
+
+Both the top-hat and the gradient work in x and y, so paint that runs across the image (loops,
+crossing lines) is found as well as paint running away from the car.
 
 Returns a binary {0, 1} uint8 mask the same size as the input, like model_utils.inference().
 """
@@ -21,24 +24,31 @@ def detect_lane_pixels(image, tophat_thresh=20, tophat_ksize=15, chroma_max=50,
     """
     :param image: BGR camera image
     :param tophat_thresh: minimum brightness above the local background (0-255)
-    :param tophat_ksize: structuring element width (px); must be wider than the paint
+    :param tophat_ksize: structuring element length (px); must be longer than the paint is wide
     :param chroma_max: maximum max(B,G,R) - min(B,G,R) for "white"
-    :param sobel_thresh: minimum |d/dx| of the lightness near a paint pixel
+    :param sobel_thresh: minimum gradient magnitude of the lightness near a paint pixel
     :param horizon_row: rows above this are zeroed (sky / buildings); None keeps everything
     """
     light = cv2.cvtColor(image, cv2.COLOR_BGR2HLS)[:, :, 1]
     chroma = image.max(axis=2).astype(np.int16) - image.min(axis=2)
 
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (tophat_ksize, 3))
-    tophat = cv2.morphologyEx(light, cv2.MORPH_TOPHAT, kernel)
+    # a stripe is brighter than its surroundings across its width; test a horizontal window for
+    # paint running up the image and a vertical one for paint running across it
+    tophat = np.maximum(
+        cv2.morphologyEx(light, cv2.MORPH_TOPHAT, np.ones((3, tophat_ksize), np.uint8)),
+        cv2.morphologyEx(light, cv2.MORPH_TOPHAT, np.ones((tophat_ksize, 3), np.uint8)),
+    )
 
-    sobelx = np.abs(cv2.Sobel(light, cv2.CV_32F, 1, 0, ksize=3))
+    gx = cv2.Sobel(light, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(light, cv2.CV_32F, 0, 1, ksize=3)
     # a paint pixel's own centre has ~0 gradient; dilate so its edges cover it
-    edges = cv2.dilate((sobelx > sobel_thresh).astype(np.uint8), np.ones((1, 7), np.uint8))
+    edges = cv2.dilate((np.hypot(gx, gy) > sobel_thresh).astype(np.uint8), np.ones((7, 7), np.uint8))
 
     mask = (tophat > tophat_thresh) & (chroma < chroma_max) & (edges > 0)
     mask = mask.astype(np.uint8)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 1), np.uint8))
+    # remove 1-px speckle in either direction
+    mask = mask & (cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 1), np.uint8))
+                   | cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((1, 3), np.uint8)))
 
     if horizon_row is not None:
         mask[:int(horizon_row)] = 0
