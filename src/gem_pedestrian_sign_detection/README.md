@@ -1,0 +1,212 @@
+# gem_pedestrian_sign_detection
+
+Camera-based detector for **pedestrians** and **stop signs** on the GEM e2 (ZED2 front camera). It covers the perception half of objectives **O4** (stop for a stop sign or crossing pedestrians) and **O5** (resume automatically). It does not decide when to stop or drive the car. It reports what is ahead, how far away it is, and whether it matters, and the stop logic decides what to do.
+
+**Status:** the node runs on the recorded bag and publishes. `in_path` is a crude placeholder and `relevant` is always `true` (see [Known limitations](#known-limitations)). It has not been tested against real pedestrians or stop signs, and it has not run on the car.
+
+## Where it fits
+
+```
+ZED image + depth ──> gem_pedestrian_sign_detection ──> /perception/obstacles ─┐
+                                                                               │
+ZED image ──> gem_lane_detection ──> /lane/path ───────────────────────────────┼──> gem_stop_logic (FSM)
+                                                                               │         │
+/pacmod/vehicle_speed_rpt ─────────────────────────────────────────────────────┘         v
+                                                                                /behavior/status
+                                                                                         │
+                                                                    camera-following speed controller
+                                                                          (NOT WRITTEN YET)
+                                                                                         │
+                                                                                      PACMod
+```
+
+| Package | Role | State |
+| --- | --- | --- |
+| `gem_lane_detection` | Camera -> `/lane/path` (steering waypoints, `base_link`) | Written, tested offline on `track_run_1` |
+| `gem_pedestrian_sign_detection` (this package) | Camera + depth -> `/perception/obstacles` | Written, partly stubbed |
+| `gem_stop_logic` | Obstacles + lane path + speed -> `/behavior/status` (target speed, brake hold) | Written, tested with synthetic scenarios only |
+| Camera-following controller | `/behavior/status` -> throttle, brake, steering | Not written |
+
+No GPS/GNSS, wheel odometry, or corner cameras are used.
+
+## What the node does
+
+For every synchronized image + depth pair:
+
+1. **Detect** people and stop signs with YOLO (COCO classes `person` = 0, `stop sign` = 11). The node logs `model.names` at startup so the mapping can be confirmed.
+2. **Track** them with BoT-SORT (`model.track(..., persist=True)`) so each object keeps an ID across frames. The FSM depends on this: it counts *distinct* pedestrians that cross, and it avoids stopping twice for the same sign. IDs are prefixed by kind (`person-12`, `sign-7`) so they are unique across both classes.
+3. **Estimate range.** Take the median of valid depth pixels (finite, > 0) over the middle ~50% of the box. Single pixels are noisy and often land on the background. Too few valid pixels means no distance, not a guess.
+4. **Convert to the vehicle frame.** Back-project the box center through the ZED intrinsics (`camera_info`) into the optical frame, then transform to `base_link` with TF. Raw depth Z is distance along the camera axis, not forward distance from the car. `base_link` is midway between the axles (x forward, y left).
+5. **Classify** `in_path` (is it in the corridor the car will drive through) and `relevant` (should it affect driving at all). Both are placeholders for now.
+6. **Publish** one message per processed frame on `/perception/obstacles`, stamped with the **original image time**.
+
+## Interfaces
+
+### Subscriptions
+
+| Topic | Type | Use |
+| --- | --- | --- |
+| `/zed/zed_node/rgb/image_rect_color` | `sensor_msgs/Image` (bgra8, 640x360) | Detection input and output timestamp |
+| `/zed/zed_node/depth/depth_registered` | `sensor_msgs/Image` (32FC1, metres) | Range, aligned to the RGB image |
+| `/zed/zed_node/rgb/camera_info` | `sensor_msgs/CameraInfo` | Intrinsics and optical frame name (read once) |
+| `/tf`, `/tf_static` | TF | Optical frame -> `base_link` |
+
+The bag's camera topics are Best Effort, so the node subscribes with `qos_profile_sensor_data`. Image and depth are matched with an `ApproximateTimeSynchronizer` (`queue_size=1`, `slop=0.05`): an old frame is worse than a dropped one.
+
+### Publications
+
+| Topic | Type | Meaning |
+| --- | --- | --- |
+| `/perception/obstacles` | `std_msgs/String` (JSON) | Detections for the FSM. **Do not rename**; `gem_stop_logic` subscribes to it |
+| `/perception/debug_image` | `sensor_msgs/Image` | Annotated frame for humans (off on the car) |
+
+### `/perception/obstacles` contract
+
+Coordinates are metres in `base_link`. Timestamps use the ROS clock (sim time during bag replay).
+
+```json
+{
+  "stamp": 123.45,
+  "frame_id": "base_link",
+  "objects": [
+    {"kind": "person", "track_id": "person-12", "confidence": 0.91,
+     "forward_m": 6.1, "in_path": true, "relevant": true},
+    {"kind": "stop_sign", "track_id": "sign-7", "confidence": 0.94,
+     "forward_m": 8.2, "in_path": false, "relevant": true}
+  ]
+}
+```
+
+Rules the FSM relies on:
+
+- **Heartbeat on every successful frame**, including `"objects": []`. An empty list means "inference worked and nothing is there". A missing message means "fault".
+- **Never publish an empty list on failure.** If inference or image conversion throws, the node logs and skips publishing. The FSM then sees stale input and brakes, which is correct.
+- **`stamp` is the image time**, not the publish time, so the FSM's freshness checks are honest.
+- **`forward_m: null`** means distance unavailable (no valid depth or TF failed). For a relevant detection above the confidence threshold, the FSM treats this as a fault and enters `FAILSAFE`.
+- **Keep reporting a track after it leaves the path.** The FSM needs to see a pedestrian exit before it counts the crossing.
+- IDs must be stable for the whole encounter. The FSM cannot repair tracker ID switches.
+
+## How the FSM uses it (summary)
+
+Full details are in `gem_stop_logic/README.md`. In brief:
+
+- The FSM stays in `FAILSAFE` (brake) until it has fresh obstacles, a fresh `/lane/path`, and a vehicle speed report.
+- A stop sign confirmed in 3 of 5 frames is latched. The target speed is capped by a braking envelope, then a verified full stop starts a 3 s hold, then it resumes. The same sign ID is suppressed afterwards.
+- A relevant person in the path within 15 m triggers an immediate stop. It then waits for two distinct tracks to enter and leave the corridor, plus a clear corridor, before resuming.
+- A pedestrian who disappears inside the corridor blocks resuming on purpose.
+
+## Setup
+
+Dependencies (pin NumPy and OpenCV so `cv_bridge`, which is built against NumPy 1.x, keeps working):
+
+```bash
+pip install "numpy<2" "opencv-python<4.12" ultralytics
+sudo apt install ros-humble-tf2-ros ros-humble-tf2-geometry-msgs \
+  ros-humble-message-filters ros-humble-cv-bridge
+python3 -c "import numpy, cv2; print(numpy.__version__, cv2.__version__)"
+python3 -c "from cv_bridge import CvBridge; print('cv_bridge ok')"
+```
+
+Ultralytics also needs `lap` for the tracker; it installs it automatically on first use (rerun the node afterwards).
+
+Put the weights in `models/` **before building** so `setup.py` installs them (they are git-ignored):
+
+```bash
+python3 -c "from ultralytics import YOLO; YOLO('yolov8n.pt')"
+mv yolov8n.pt models/
+```
+
+Build:
+
+```bash
+cd ~/gem_ws
+colcon build --symlink-install --packages-select gem_pedestrian_sign_detection
+source install/setup.bash
+```
+
+## Run
+
+For bag replay, every node must use sim time and the bag must publish the clock (do not use `-l` while testing tracking, because looping resets track state):
+
+```bash
+# T1: detector
+ros2 run gem_pedestrian_sign_detection pedestrian_sign_node --ros-args -p use_sim_time:=true -p imgsz:=416
+
+# T2: bag (optionally only the topics the detector needs)
+ros2 bag play ~/bags/track_run_1 --clock
+
+# T3: lane path (needed once in_path uses it) and FSM
+ros2 launch gem_lane_detection lane_detection.launch.py use_sim_time:=true
+ros2 run gem_stop_logic stop_logic --ros-args \
+  --params-file src/gem_stop_logic/config/stop_logic.yaml -p use_sim_time:=true
+
+# Watch
+ros2 topic hz /perception/obstacles
+ros2 topic echo /perception/obstacles
+ros2 topic echo /behavior/status
+rqt_image_view          # /perception/debug_image
+```
+
+### Parameters
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `model_path` | installed `models/yolov8n.pt` | YOLO weights |
+| `person_conf` | 0.3 | Person cutoff (looser, to be safe) |
+| `sign_conf` | 0.5 | Stop sign cutoff |
+| `imgsz` | 640 | Inference size. 320-416 is much faster on CPU |
+| `target_frame` | `base_link` | Output frame |
+| `corridor_half_width_m` | 1.5 | Placeholder `in_path` threshold |
+| `max_age_s` | 0.0 (off) | Skip frames older than this. Sim time only |
+| `publish_debug` | true | Publish `/perception/debug_image`. Set false on the car |
+
+The node's thresholds are deliberately looser than the FSM's. The FSM applies its own confidence threshold and confirmation logic.
+
+## Verifying it works
+
+Move on only when each stage passes.
+
+1. **Startup:** the log shows class 0 = `person`, class 11 = `stop sign`, then `camera_info received, frame=zed_left_camera_optical_frame`.
+2. **Plumbing:** `/perception/obstacles` publishes with `stamp` advancing with the bag clock, and `objects` is `[]` when nothing is detected. If it is silent, look for `inference failed` or `TF failed` in the node output.
+3. **Detections:** in `/perception/debug_image`, people and signs get the right label. A walking person keeps the same ID for the whole pass. Watch for false positives (poles, shadows).
+4. **Distance:** compare `forward_m` with tape-measured distances. Expect an offset of roughly the camera's mounting position ahead of `base_link` (about 0.4 m). `null` on clearly visible people means a depth or TF problem.
+5. **Latency:** the node logs frame age every 2 s (sim time). If it grows during a run, frames are piling up behind inference.
+6. **FSM:** with all nodes on sim time, `/behavior/status` leaves `FAILSAFE`. A sign visible for several frames leads to `STOPPING_SIGN`. A relevant person in the path leads to `YIELD_PEDESTRIANS`. Killing this node should return the FSM to `FAILSAFE` within its freshness timeout.
+
+Measured so far (laptop, CPU only, no GPU): about 11-15 Hz against a ~29 Hz camera, with occasional gaps of 0.4-0.6 s and one 2.3 s gap. That is too slow and uneven for stable FSM operation, so expect `FAILSAFE` drops until inference is faster. The car's GPU is still an open question.
+
+## Known limitations
+
+- **`in_path` is a placeholder:** `abs(left_m) < corridor_half_width_m`. It should compare the person's body footprint against the `/lane/path` corridor, including vehicle width and a margin.
+- **`relevant` is always `true`:** every detected stop sign counts, including ones for cross streets. It needs real logic: signs that govern our lane, and pedestrians near the route, including people waiting beside the path.
+- **`track_run_1` may contain no people or stop signs.** Then every message is empty and the interesting paths cannot be tested. Record a bag with a person at tape-measured distances (e.g. 3, 5, 8, 10 m) crossing the path, plus a stop sign in view.
+- **Depth and distance are unvalidated** against real ranges. The stop-sign standoff (3 m default in the FSM) is not a measured stop-line offset.
+- **CPU-only inference** is slow (see above).
+- **No controller yet.** The FSM output does not reach PACMod, so braking behavior cannot be tested.
+- **Untested on the car.** For a first on-car run: low speed cap, a driver ready on the override.
+
+## Next steps
+
+1. Subscribe to `/lane/path` and implement the corridor-based `in_path`.
+2. Implement `relevant` for signs and pedestrians.
+3. Record a bag with real pedestrians and a stop sign, and validate IDs and distances.
+4. Get inference to a stable rate (GPU driver, smaller `imgsz`, or an exported model) and measure end-to-end latency for the FSM's timeouts.
+5. Write the camera-following controller and a behavior-message watchdog, then calibrate the stop standoff.
+
+## Layout
+
+```
+gem_pedestrian_sign_detection/
+├── package.xml
+├── setup.py
+├── setup.cfg
+├── resource/gem_pedestrian_sign_detection
+├── gem_pedestrian_sign_detection/
+│   ├── __init__.py
+│   └── pedestrian_sign_node.py     # node (median_depth() is a pure function)
+├── launch/
+├── config/
+├── models/                         # YOLO weights (git-ignored)
+├── scripts/
+└── test/
+```
