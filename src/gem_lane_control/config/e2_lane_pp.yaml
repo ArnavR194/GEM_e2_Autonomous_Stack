@@ -1,0 +1,36 @@
+lane_pure_pursuit:
+  ros__parameters:
+    vehicle_name: 'e2'
+    rate_hz: 20
+    path_topic: /lane/path
+    # e2 geometry: wheelbase from e2_pp.yaml; base_link is midway between the axles
+    wheelbase: 1.75
+    rear_axle_offset: 0.87
+    look_ahead: 5.0
+    # LOW for first tests. Raise only after the car holds the lane at this speed.
+    desired_speed: 1.5
+    max_speed: 3.0
+    max_lat_accel: 1.0
+    hold_speed: 0.8
+    max_accel: 0.5
+    # lane-loss watchdog (CONTEXT: hold last path ~0.5 s and slow, then stop)
+    path_fresh_timeout: 0.3
+    path_hold_timeout: 0.5
+    # '' until the stop-sign / pedestrian logic publishes a Float32 speed limit
+    speed_limit_topic: ''
+    speed_limit_timeout: 0.5
+    max_stop_brake: 0.7
+    stop_ramp_duration: 1.5
+    hold_brake: 0.6
+    kick_start_accel: 0.3
+    kick_start_duration: 1.0
+    kick_start_speed_threshold: 0.10
+    pid:
+      kp: 0.6
+      ki: 0.0
+      kd: 0.1
+      wg: 10.0
+    filter:
+      cutoff: 1.2
+      fs: 30.0
+      order: 4

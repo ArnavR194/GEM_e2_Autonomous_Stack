@@ -35,7 +35,21 @@ BOTTOM_ROW = 345
 # cones and barrier tape have white reflective bands; drop paint candidates next to orange / red
 ORANGE_LOWER, ORANGE_UPPER = np.array([0, 120, 100]), np.array([22, 255, 255])
 RED_LOWER, RED_UPPER = np.array([165, 120, 100]), np.array([179, 255, 255])
-CONE_DILATE = 15  # px
+CONE_DILATE = 21  # px
+
+# Vegetation is darker and more saturated than any pavement. Measured on track_run_1 (HSV):
+#   grass    S median 78-89, V 32-89       asphalt  S 28-42, V 82-112
+#   bushes   S median 54,    V 31-78       concrete S 5-12,  V 126-153
+# Curb, sidewalk and wall-base edges next to vegetation pass the paint test, so blobs that
+# mostly border it are dropped. S >= 55 keeps the dark asphalt section (frames 0-800) intact.
+VEG_LOWER, VEG_UPPER = np.array([5, 55, 20]), np.array([60, 255, 110])
+VEG_DILATE = 7          # px
+MAX_VEG_FRAC = 0.5      # drop a blob if more than this fraction of it touches vegetation
+
+# Pillars, door frames and wall corners show up as near-vertical stripes just below the horizon.
+# Real paint that far away is never vertical in the image (perspective makes it diagonal).
+VERTICAL_DEG = 15       # major axis within this many degrees of vertical
+VERTICAL_MAX_BOTTOM = 290  # ... and the blob ends above this row
 
 # connected-component filter
 MIN_AREA = 40          # px; smaller blobs are speckle
@@ -43,14 +57,16 @@ MIN_ELONGATION = 4.0   # major / minor axis; paint stripes are long and thin
 MAX_FILL = 0.6         # blob area / bounding-box area; a diagonal stripe fills little of its box
 
 
-def lane_mask(image: np.ndarray) -> np.ndarray:
-    mask = detect_lane_pixels(image, horizon_row=HORIZON_ROW)
+def lane_mask(image: np.ndarray, tophat_thresh: int = 20) -> np.ndarray:
+    mask = detect_lane_pixels(image, tophat_thresh=tophat_thresh, horizon_row=HORIZON_ROW)
     mask[BOTTOM_ROW:] = 0
 
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     coloured = cv2.inRange(hsv, ORANGE_LOWER, ORANGE_UPPER) | cv2.inRange(hsv, RED_LOWER, RED_UPPER)
     coloured = cv2.dilate(coloured, np.ones((CONE_DILATE, CONE_DILATE), np.uint8))
     mask[coloured > 0] = 0
+
+    veg = cv2.dilate(cv2.inRange(hsv, VEG_LOWER, VEG_UPPER), np.ones((VEG_DILATE, VEG_DILATE), np.uint8))
 
     # close small gaps along the paint before measuring blob shapes
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
@@ -62,9 +78,15 @@ def lane_mask(image: np.ndarray) -> np.ndarray:
         if area < MIN_AREA:
             continue
         ys, xs = np.nonzero(labels[y:y + h, x:x + w] == i)
+        if np.mean(veg[ys + y, xs + x] > 0) > MAX_VEG_FRAC:
+            continue
         cov = np.cov(np.stack((xs, ys)).astype(np.float32))
-        evals = np.sort(np.linalg.eigvalsh(cov))
+        evals, evecs = np.linalg.eigh(cov)  # ascending
         elongation = np.sqrt(evals[1] / max(evals[0], 1e-3))
+        major = evecs[:, 1]
+        tilt = np.degrees(np.arctan2(abs(major[0]), abs(major[1])))  # 0 = vertical
+        if elongation >= MIN_ELONGATION and tilt < VERTICAL_DEG and y + h < VERTICAL_MAX_BOTTOM:
+            continue
         fill = area / float(w * h)
         # long thin blobs are paint; a diagonal stripe also has a sparse bounding box
         if elongation >= MIN_ELONGATION or fill <= MAX_FILL and max(w, h) > 30:

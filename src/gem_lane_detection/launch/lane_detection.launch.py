@@ -16,14 +16,18 @@ def generate_launch_description():
 
     detector = DeclareLaunchArgument(
         'detector', default_value='classical', description='classical | enet')
+    use_sim_time = DeclareLaunchArgument(
+        'use_sim_time', default_value='false', description='true when replaying a bag with --clock')
 
     return LaunchDescription([
         detector,
+        use_sim_time,
         Node(
             package='gem_lane_detection',
             executable='lane_detection',
             name='lane_detection',
             output='screen',
-            parameters=[config_path, {'detector': LaunchConfiguration('detector')}],
+            parameters=[config_path, {'detector': LaunchConfiguration('detector'),
+                                      'use_sim_time': LaunchConfiguration('use_sim_time')}],
         ),
     ])

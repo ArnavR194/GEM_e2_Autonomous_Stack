@@ -98,6 +98,30 @@ def _histogram_peak(histogram, lo, hi, min_count):
     return idx if histogram[idx] >= min_count else None
 
 
+def _nearest_peak(histogram, lo, hi, centre, min_count, smooth=9):
+    """
+    Column of the histogram peak in [lo, hi) closest to `centre`. Used on a cold start: the car's
+    own lane lines are the nearest ones, not necessarily the strongest (a neighbouring lane's
+    edge line can have more paint in view).
+    """
+    lo, hi = max(int(lo), 0), min(int(hi), histogram.shape[0])
+    if hi <= lo:
+        return None
+    raw = histogram[lo:hi]
+    h = np.convolve(raw, np.ones(smooth) / smooth, mode="same")
+    r = smooth // 2
+    # a thin line's smoothed peak can sit a pixel or two off the paint, so test the raw count
+    # anywhere within the smoothing window
+    peaks = [i for i in range(1, len(h) - 1)
+             if h[i] >= h[i - 1] and h[i] > h[i + 1] and raw[max(i - r, 0):i + r + 1].max() >= min_count]
+    if not peaks:
+        return None
+    best = min(peaks, key=lambda i: abs(lo + i - centre))
+    # refine on the raw histogram around the smoothed peak
+    a, b = max(best - smooth, 0), min(best + smooth + 1, len(h))
+    return lo + a + int(np.argmax(histogram[lo + a:lo + b]))
+
+
 def lane_fit(binary_warped, nwindows=20, margin=25, minpix=10, min_fit_pix=50,
              left_base=None, right_base=None, base_search=60, min_peak=15):
     """
@@ -108,7 +132,7 @@ def lane_fit(binary_warped, nwindows=20, margin=25, minpix=10, min_fit_pix=50,
 
     left_base / right_base: expected column of each line at the bottom of the BEV
     (e.g. from the previous frame). When given, the start is searched only within
-    +-base_search px of it; otherwise the left / right half of the image is searched.
+    +-base_search px of it; otherwise the peak nearest the centre in the left / right half is used.
 
     Returns None if neither line was found, else a dict where 'left_fit' / 'right_fit'
     are np.polyfit coefficients (x = A*y^2 + B*y + C, BEV pixels) or None.
@@ -120,11 +144,11 @@ def lane_fit(binary_warped, nwindows=20, margin=25, minpix=10, min_fit_pix=50,
     if left_base is not None:
         leftx_base = _histogram_peak(histogram, left_base - base_search, left_base + base_search, min_peak)
     else:
-        leftx_base = _histogram_peak(histogram, 0, midpoint, min_peak)
+        leftx_base = _nearest_peak(histogram, 0, midpoint, midpoint, min_peak)
     if right_base is not None:
         rightx_base = _histogram_peak(histogram, right_base - base_search, right_base + base_search, min_peak)
     else:
-        rightx_base = _histogram_peak(histogram, midpoint, width, min_peak)
+        rightx_base = _nearest_peak(histogram, midpoint, width, midpoint, min_peak)
 
     # both seeds landed on the same paint: keep only the side it is closest to
     if leftx_base is not None and rightx_base is not None and rightx_base - leftx_base < 2 * margin:

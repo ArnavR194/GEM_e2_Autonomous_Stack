@@ -94,6 +94,17 @@ class LaneEstimator:
                 left_fit = None
         left_fit, right_fit = self._assign_sides(left_fit, right_fit)
 
+        # the car is in its lane, so its left line is on its left within about a lane width (and
+        # likewise right). Anything else belongs to a neighbouring lane: drop it and forget its
+        # history so the next search is not seeded there.
+        for side, fit in (("left", left_fit), ("right", right_fit)):
+            if fit is not None and not self._in_own_lane(fit, side):
+                (self.left if side == "left" else self.right).reset()
+                if side == "left":
+                    left_fit = None
+                else:
+                    right_fit = None
+
         if left_fit is not None and right_fit is not None:
             self._update_lane_width(left_fit, right_fit)
 
@@ -141,6 +152,16 @@ class LaneEstimator:
         else:
             is_left = d_l < d_r
         return (fit, None) if is_left else (None, fit)
+
+    def _in_own_lane(self, fit, side, inside=0.15, outside=0.85):
+        """
+        Lateral offset of the line at the BEV's near edge, measured outward from the car's centre
+        line, must be within [-inside, outside] lane widths. Allows the car to sit up to ~0.35 lane
+        widths off-centre (or on the line) without accepting the neighbouring lane's lines.
+        """
+        _, y_left = self.px_to_m(self._bottom_col(fit), self.bev_h - 1)
+        offset = y_left if side == "left" else -y_left
+        return -inside * self.lane_width <= offset <= outside * self.lane_width
 
     def _plausible_pair(self, left_fit, right_fit, lo=0.5, hi=1.6):
         """Both lines must stay roughly a lane width apart over the waypoint range."""

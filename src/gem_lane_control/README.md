@@ -1,0 +1,96 @@
+# gem_lane_control
+
+Camera lane following for the GEM e2 (objective O3). It runs pure pursuit and a speed PID on the
+waypoints from `gem_lane_detection`, and needs no GPS.
+
+```
+/lane/path (nav_msgs/Path, base_link) ──► lane_pure_pursuit ──► /pacmod/steering_cmd
+/pacmod/vehicle_speed_rpt ─────────────►                    ──► /pacmod/accel_cmd, brake_cmd, shift_cmd
+joystick LB+RB / LB, PACMod override ──►                    ──► /pacmod/global_cmd
+```
+
+## Run
+
+```bash
+colcon build --symlink-install --packages-select gem_lane_detection gem_lane_control
+source install/setup.bash
+
+# 1. dry run on a bag: computes everything, never commands PACMod
+ros2 launch gem_lane_control lane_following.launch.py dry_run:=true use_sim_time:=true
+ros2 bag play ros_bags/track_run_1 --clock          # another terminal
+# RViz: /lane/path, /lane_control/target_point (base_link); echo /lane_control/state
+
+# 2. on the car (drivers up first: sensor_init + dbw_joystick from basic_launch)
+ros2 launch gem_lane_control lane_following.launch.py                    # classical detector
+ros2 launch gem_lane_control lane_following.launch.py detector:=enet     # SimpleENet
+# LB+RB on the joystick to engage, LB to disengage; grabbing the wheel or pedals also disengages
+```
+
+Parameters are in `config/e2_lane_pp.yaml`. `desired_speed` starts at **1.5 m/s** for first
+tests.
+
+## What it does each tick (20 Hz)
+
+1. **Watchdog** on the age of `/lane/path`:
+   - ≤ 0.3 s: **track**
+   - 0.3–0.5 s: **hold**. Use the last path, shifted back by the distance driven, and slow to 0.8 m/s.
+   - \> 0.5 s, or no path yet: **stop**
+2. **Steering:** shift the waypoints to the rear axle (+0.87 m). Lookahead is
+   `ld = 5 m + 2·max(0, v − 2.5)`. The target point is interpolated where the path crosses the
+   lookahead circle. Then `κ = 2 sin α / ld`, `δ = atan(L κ)`, mapped to a steering-wheel angle with
+   `front2steer` and clamped to ±35° at the wheels. All of this is the same maths as
+   `gem_gnss_control`.
+3. **Target speed:** `min(desired_speed, √(a_lat_max / |κ|), hold speed, external limit)`. It
+   slows for the loops and brakes gently if the car is more than 0.3 m/s over.
+4. **Speed PID, Butterworth filter and e2 kick-start:** unchanged from `gem_gnss_control`.
+5. **Stopping:** ramp the brake to 0.7 over 1.5 s, keep the last steering command, and once
+   stopped **hold 0.6 brake in FORWARD**. The GNSS controller shifts to neutral here, but
+   re-shifting needs more than 50% brake, which would block an automatic resume. When the lane
+   comes back, it resumes on its own.
+
+**Stop logic hook:** set `speed_limit_topic` to a `std_msgs/Float32` topic and the controller obeys
+it. A limit of 0 brakes to a stop. If the topic goes silent for more than 0.5 s, the controller
+also stops, as a fail-safe. Milestones 4–5 (stop sign, pedestrians) plug in here.
+
+## Tests
+
+```bash
+python3 -m pytest test/                       # maths: no ROS needed
+python3 scripts/replay_on_bag.py ../../ros_bags/track_run_1 --out /tmp/replay.csv --detector classical
+```
+
+The unit tests check:
+- a straight path gives zero steering
+- the left/right sign convention
+- pure pursuit on a circle through the rear axle returns that circle's curvature, which validates
+  the rear-axle offset
+- lookahead interpolation and end cases
+- `front2steer` matches the GNSS controller
+- the curvature speed limit
+- the watchdog states
+
+`replay_on_bag.py` runs detection and the controller maths over a bag, using the recorded speed,
+and reports what would have been commanded. It's open loop: a person was driving in the bag, so it
+checks signs, jitter and lane-loss handling, not tracking.
+
+Replay on `track_run_1`, 2471 frames, open loop:
+
+| detector | track | hold | stop | median \|steer\| | frame-to-frame change (median / 95th pct) |
+|---|---|---|---|---|---|
+| classical | 90% | 2% | 8% | 48° | 0.5° / 47° |
+| SimpleENet (`simple_enet_gray_track.pth`) | 84% | 3% | 13% | 46° | 0.4° / 31° |
+
+Steering is in steering-wheel degrees; 48° is about 2° at the front wheels. ENet's steering is
+smoother, but it stops more often.
+
+## Not yet verified
+
+- **Not built with colcon or run under ROS 2:** there was no ROS on the dev machine. Check on the
+  car's computer first, in dry run.
+- **No closed-loop testing:** no simulator run and no on-car run. Gains are the GNSS controller's.
+  Look-ahead and lateral-acceleration limits are starting values.
+- **Steering jumps on re-acquire:** when the lane comes back after being lost, the commanded
+  steering can jump by hundreds of degrees at the wheel. PACMod's `angular_velocity_limit`
+  (4 rad/s) spreads that over about 2 s, and by then the car is normally stopped.
+- **Hold dead-reckoning:** it assumes the car drives straight for up to 0.5 s, which is
+  approximate in the loops.

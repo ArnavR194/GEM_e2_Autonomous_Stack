@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>gem_lane_control</name>
+  <version>0.0.0</version>
+  <description>Pure pursuit + speed PID following the camera lane path (/lane/path)</description>
+  <maintainer email="gem@todo.todo">team DJ_AH</maintainer>
+  <license>TODO: License declaration</license>
+
+  <depend>rclpy</depend>
+  <depend>std_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>pacmod2_msgs</depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-scipy</exec_depend>
+  <exec_depend>python3-pygame</exec_depend>
+  <exec_depend>gem_lane_detection</exec_depend>
+  <exec_depend>gem_gnss_control</exec_depend>
+  <exec_depend>joy</exec_depend>
+
+  <test_depend>python3-pytest</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

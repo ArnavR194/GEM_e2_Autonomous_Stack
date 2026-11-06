@@ -39,14 +39,24 @@ python3 scripts/run_on_bag.py ../../ros_bags/track_run_1 --out /tmp/lane_debug -
 
 On `track_run_1` (2471 frames, driven by hand across the whole lot):
 
-| detector | both lines | one line | lost |
-|---|---|---|---|
-| classical | 46% | 28% | 26% |
-| SimpleENet (MP1 sim weights, grayscale) | 46% | 29% | 25% |
+| detector | val lane IoU | both lines | one line | lost |
+|---|---|---|---|---|
+| classical (default) | – | 48% | 32% | 20% |
+| SimpleENet, MP1 sim weights (`simple_enet_sim_gray.pth`) | – | 52% | 21% | 27% |
+| **SimpleENet grayscale, fine-tuned on corrected labels** (`simple_enet_gray_track.pth`) | **0.77** | 49% | 23% | 27% |
 
-Both detectors hold the lane on the straights. Almost all of the lost frames are stretches where
-the driver crossed lines at steep angles or drove across open pavement with no lane in view. In the
-tight loops only one line is usually visible.
+The fine-tuned model was trained for 30 epochs from the MP1 weights, on 239 corrected frames of
+`track_run_1` (see Retraining below). Its val IoU went from 0.60 (uncorrected labels) to 0.77.
+End to end it holds both lines as often as the classical detector, but it reports lost more
+often. So **classical stays the default** and `detector:=enet` uses the new model.
+
+Caveats:
+- **No held-out test.** Every number here comes from the bag the model was trained on, which
+  covers one sunny run. Record another run to test properly.
+- **"Lost" is not simply bad.** Most lost frames are stretches where the driver cut across lines or
+  crossed open pavement with no lane in view, where reporting lost is correct.
+- **The own-lane check removed false locks.** These numbers include it (see Known limitations).
+  Before it, both detectors could lock onto the neighbouring lane and still count as "found".
 
 ## What changed from MP1
 
@@ -70,7 +80,10 @@ Load it with `model_in_channels: 1`.
 python3 scripts/extract_bag_frames.py ../../ros_bags/track_run_1 --out data/track --every 10
 # 2. auto-label (MP1 relabel.py, adapted to real lighting)
 python3 scripts/relabel.py --dataset_path data/track
-# 3. fix labels by hand: paint/erase with the mouse, x rejects a frame (needs GUI opencv-python)
+# 3. apply the recorded per-frame corrections (track_run_1: 77 frames with erase boxes,
+#    13 faint-paint frames relabelled at a lower threshold, 9 frames rejected)
+python3 scripts/apply_label_fixes.py scripts/label_fixes_track_run_1.json --dataset_path data/track
+# 3b. optional: fix anything else by hand with the mouse (needs GUI opencv-python)
 python3 scripts/review_masks.py --dataset_path data/track
 # 4. train: grayscale fine-tuned from the MP1 sim weights
 python3 scripts/train.py --data data/track --reviewed-only \
@@ -85,9 +98,11 @@ python3 scripts/run_on_bag.py ../../ros_bags/track_run_1 --out /tmp/enet --detec
 real track the paint's median V is about 181, and the brightest 10% of the concrete is V ≥ 154. No
 global threshold separates the two. `relabel.py` keeps MP1's steps (white threshold → horizon cut →
 speckle removal) but asks whether a pixel is brighter than the road around it. It then keeps only
-long, thin blobs and drops anything next to orange or red (cone bands, barrier tape) and the hood
-rows. What it still gets wrong is mostly building bases, curbs and pavement-pad edges near the
-horizon. Fix those in `review_masks.py`.
+long, thin blobs and drops anything next to orange or red (cone bands, barrier tape), blobs that
+mostly border vegetation (curbs, sidewalk and wall-base edges), and the hood rows. What it still
+gets wrong is pedestrians' legs, some building bases and pillars, and bright pavement-pad edges near
+the horizon. For `track_run_1` those are erased in `label_fixes_track_run_1.json`. For a new bag,
+use `review_masks.py`, or add a fixes file the same way.
 
 **Augmentation** (`dataset.augment_pair`, training split only):
 
@@ -119,7 +134,10 @@ and the lane width measures about 3.1–3.2 m.
 - `x = f(y)` cannot represent a line that runs sideways in the BEV, as in the sharp loops or when
   heading across the lane. For the loops, consider fitting in a rotated frame or tracking the
   centreline directly.
-- On a lot with several parallel lanes, a single visible line is assigned left/right from the
-  previous frame. After a cold start it may lock onto the neighbouring lane.
+- **Neighbouring lane (fixed, keep an eye on it):** on a lot with parallel lanes, the tracker used
+  to lock onto the next lane. At `track_run_1` frame 0, the cold start took the strongest line (a
+  far edge line), and the controller would have steered about 420° left on a straight. Now the cold
+  start takes the nearest line on each side. Every frame, a line is also rejected unless it is within
+  −0.15…0.85 lane widths of the car on its own side. The regression test is in `test/test_lane_fit.py`.
 - The BEV assumes flat ground and a fixed camera pitch. Braking dive will shift the far end.
 - Lane width prior is 3.5 m in the config; tape-measure the real track and update it.
