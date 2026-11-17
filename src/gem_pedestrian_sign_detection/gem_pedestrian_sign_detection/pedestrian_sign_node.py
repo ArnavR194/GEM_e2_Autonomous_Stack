@@ -24,6 +24,25 @@ PACKAGE_NAME = "gem_pedestrian_sign_detection"
 KINDS = {0: "person", 11: "stop_sign"}
 ID_PREFIX = {"person": "person", "stop_sign": "sign"}
 
+# front camera topics per vehicle (VEHICLE_NAME); each can be overridden by parameter
+CAMERA_TOPICS = {
+    # ZED2: rectified bgra8 + 32FC1 depth in metres, both 640x360
+    "e2": dict(image="/zed/zed_node/rgb/image_rect_color",
+               depth="/zed/zed_node/depth/depth_registered",
+               info="/zed/zed_node/rgb/camera_info"),
+    # OAK-D (depthai_ros_driver rgbd_pcl): raw bgr8 + 16UC1 depth in millimetres, aligned to RGB
+    "e4": dict(image="/oak/rgb/image_raw",
+               depth="/oak/stereo/image_raw",
+               info="/oak/rgb/camera_info"),
+}
+
+
+def depth_to_metres(depth):
+    """ZED depth is float metres; OAK depth is uint16 millimetres (0 = invalid)."""
+    if depth.dtype == np.uint16:
+        return depth.astype(np.float32) * 0.001
+    return depth.astype(np.float32, copy=False)
+
 
 def median_depth(depth, cx, cy, w, h):
     """Median valid depth (m) over the middle ~50% of the box, or None."""
@@ -54,6 +73,11 @@ class PedestrianSignNode(Node):
         self.declare_parameter("corridor_half_width_m", 1.5)  # placeholder for in_path
         self.declare_parameter("max_age_s", 0.0)           # skip frames older than this; 0 = off
         self.declare_parameter("publish_debug", True)      # turn off on the car
+        vehicle = os.environ.get("VEHICLE_NAME", "e2")
+        topics = CAMERA_TOPICS.get(vehicle, CAMERA_TOPICS["e2"])
+        self.declare_parameter("image_topic", topics["image"])
+        self.declare_parameter("depth_topic", topics["depth"])
+        self.declare_parameter("camera_info_topic", topics["info"])
 
         self.person_conf = self.get_parameter("person_conf").value
         self.sign_conf = self.get_parameter("sign_conf").value
@@ -82,13 +106,14 @@ class PedestrianSignNode(Node):
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
 
         # ---- subscriptions (bag topics are Best Effort -> sensor-data QoS) ----
+        image_topic = self.get_parameter("image_topic").value
+        depth_topic = self.get_parameter("depth_topic").value
+        info_topic = self.get_parameter("camera_info_topic").value
+        self.get_logger().info(f"vehicle {vehicle}: image {image_topic}, depth {depth_topic}")
         self.create_subscription(
-            CameraInfo, "/zed/zed_node/rgb/camera_info",
-            self.info_callback, qos_profile_sensor_data)
-        img_sub = Subscriber(self, Image, "/zed/zed_node/rgb/image_rect_color",
-                             qos_profile=qos_profile_sensor_data)
-        depth_sub = Subscriber(self, Image, "/zed/zed_node/depth/depth_registered",
-                               qos_profile=qos_profile_sensor_data)
+            CameraInfo, info_topic, self.info_callback, qos_profile_sensor_data)
+        img_sub = Subscriber(self, Image, image_topic, qos_profile=qos_profile_sensor_data)
+        depth_sub = Subscriber(self, Image, depth_topic, qos_profile=qos_profile_sensor_data)
         # queue_size=1: an old frame is worse than a dropped one
         self.sync = ApproximateTimeSynchronizer(
             [img_sub, depth_sub], queue_size=1, slop=0.05)
@@ -142,7 +167,12 @@ class PedestrianSignNode(Node):
 
         try:
             frame = self.bridge.imgmsg_to_cv2(img_msg, "bgr8")
-            depth = self.bridge.imgmsg_to_cv2(depth_msg, "passthrough")
+            depth = depth_to_metres(self.bridge.imgmsg_to_cv2(depth_msg, "passthrough"))
+            if depth.shape[:2] != frame.shape[:2]:
+                # boxes are in RGB pixels; resample depth onto the RGB grid (nearest keeps
+                # invalid pixels invalid instead of blending them into the background)
+                depth = cv2.resize(depth, (frame.shape[1], frame.shape[0]),
+                                   interpolation=cv2.INTER_NEAREST)
             results = self.model.track(
                 frame, persist=True, tracker="botsort.yaml",
                 classes=list(KINDS), conf=min(self.person_conf, self.sign_conf),

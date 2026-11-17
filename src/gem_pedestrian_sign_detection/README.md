@@ -49,6 +49,12 @@ For every synchronized image + depth pair:
 | `/zed/zed_node/rgb/image_rect_color` | `sensor_msgs/Image` (bgra8, 640x360) | Detection input and output timestamp |
 | `/zed/zed_node/depth/depth_registered` | `sensor_msgs/Image` (32FC1, metres) | Range, aligned to the RGB image |
 | `/zed/zed_node/rgb/camera_info` | `sensor_msgs/CameraInfo` | Intrinsics and optical frame name (read once) |
+
+These are the e2 (ZED2) topics. With `VEHICLE_NAME=e4`, the node defaults to the OAK-D instead:
+`/oak/rgb/image_raw` (bgr8), `/oak/stereo/image_raw` (16UC1 **millimetres**, aligned to RGB;
+converted to metres in the node) and `/oak/rgb/camera_info`. Override any of them with the
+`image_topic`, `depth_topic` and `camera_info_topic` parameters. The OAK image is not rectified,
+which slightly biases the lateral position of boxes near the image edges.
 | `/tf`, `/tf_static` | TF | Optical frame -> `base_link` |
 
 The bag's camera topics are Best Effort, so the node subscribes with `qos_profile_sensor_data`. Image and depth are matched with an `ApproximateTimeSynchronizer` (`queue_size=1`, `slop=0.05`): an old frame is worse than a dropped one.

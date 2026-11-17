@@ -1,3 +1,9 @@
 .DS_Store
 ros_bags/
-.vscode/src/gem_obstacle_detection/models/*.pt
+.vscode/
+src/gem_obstacle_detection/models/*.pt
+
+# Python build / test artifacts
+__pycache__/
+*.pyc
+.pytest_cache/

@@ -6,12 +6,18 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from ament_index_python.packages import get_package_share_directory
 
+# per-vehicle node config: e2 = ZED2 (lane_detection.yaml), e4 = OAK-D (e4_lane_detection.yaml)
+CONFIGS = {'e2': 'lane_detection.yaml', 'e4': 'e4_lane_detection.yaml'}
+
 
 def generate_launch_description():
+    vehicle_env = os.environ.get('VEHICLE_NAME', 'e2')
+    if vehicle_env not in CONFIGS:
+        raise RuntimeError(f"VEHICLE_NAME='{vehicle_env}', expected one of {sorted(CONFIGS)}")
     config_path = os.path.join(
         get_package_share_directory('gem_lane_detection'),
         'config',
-        'lane_detection.yaml'
+        CONFIGS[vehicle_env]
     )
 
     detector = DeclareLaunchArgument(

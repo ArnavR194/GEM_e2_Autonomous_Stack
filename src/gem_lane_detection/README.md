@@ -1,6 +1,7 @@
 # gem_lane_detection
 
-Camera lane detection for the GEM e2 (ZED2 front camera), adapted from our MP1 pipeline.
+Camera lane detection for the GEM e2 (ZED2 front camera) and e4 (OAK-D, see
+[Running on the e4](#running-on-the-e4-oak-d-front-camera)), adapted from our MP1 pipeline.
 It covers objectives O1 (detect the drivable region) and O2 (generate waypoints inside it).
 
 ```
@@ -122,10 +123,40 @@ use `review_masks.py`, or add a fixes file the same way.
 near-duplicates, so a random split (as in MP1) makes val scores look better than they are.
 `best.pth` is chosen by val lane IoU.
 
+## Running on the e4 (OAK-D front camera)
+
+The e4 has no ZED. Its front camera is an OAK-D (`depthai_ros_driver`, started by
+`basic_launch sensor_init` when `VEHICLE_NAME=e4`). `lane_detection.launch.py` loads
+`config/e4_lane_detection.yaml` when `VEHICLE_NAME=e4`, which:
+
+- subscribes to `/oak/rgb/image_raw`. This image is **not rectified**, so `undistort: true`
+  undistorts it with `/oak/rgb/camera_info`
+- resizes to `resize_width: 640`, so the classical detector's pixel-size thresholds (tuned on
+  640x360 ZED frames) still apply
+- uses `bev_config_e4.json`, which you must generate **once from a real e4 bag** (the K and the
+  camera pose differ from the e2):
+
+```
+ros2 bag record -s mcap -o e4_calib /oak/rgb/camera_info /oak/rgb/image_raw /tf_static   # ~10 s on a straight
+python3 scripts/generate_bev_config.py --vehicle e4 --bag ../../ros_bags/e4_calib --resize-width 640
+python3 scripts/run_on_bag.py ../../ros_bags/e4_calib --vehicle e4 --out /tmp/lane_e4   # check the BEV
+```
+
+The URDF mounts the OAK level (0° pitch), which is probably only nominal. If the lines on a straight
+fan out or converge in the BEV, rerun the generator with `--extra-pitch-deg` (positive = tilted
+further down) until they are parallel. The camera sits higher and looks less steeply down than the
+e2 ZED, so the blind zone is longer: the generator prints `bev_near` (about 5.6 m nominal). Set
+`min_ahead` in `e4_lane_detection.yaml` to that value; the node clamps it up to `bev_near` anyway.
+`gem_lane_control/config/e4_lane_pp.yaml` has the matching e4 geometry and a longer `look_ahead`.
+
+The SimpleENet weights were trained on e2 ZED frames. Use `detector: classical` on the e4 until
+the network is fine-tuned on e4 frames (`scripts/extract_bag_frames.py --vehicle e4 ...`).
+
 ## Regenerating the BEV config
 
-Edit K / R / t or the BEV rectangle in `scripts/generate_bev_config.py`, then run
-`python3 scripts/generate_bev_config.py` from this directory. To check it, warp a frame on a
+e2: edit K / R / t or the BEV rectangle in `scripts/generate_bev_config.py`, then run
+`python3 scripts/generate_bev_config.py` from this directory. With `--bag`, it reads K and the
+camera pose from `camera_info` and `/tf_static` instead (required for the e4, see above). To check it, warp a frame on a
 straight: the lines should come out vertical and parallel. With the nominal 2.87° pitch they do,
 and the lane width measures about 3.1–3.2 m.
 

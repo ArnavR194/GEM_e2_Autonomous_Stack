@@ -1,0 +1,40 @@
+lane_pure_pursuit:
+  ros__parameters:
+    vehicle_name: 'e4'
+    rate_hz: 20
+    path_topic: /lane/path
+    # e4 geometry: wheelbase from e4_pp.yaml; rear axle at x = -1.29 m from base_link (e4 URDF
+    # rear wheel joints). e4_pp.yaml's GNSS `offset` is 1.26 m, so re-measure if steering is biased.
+    wheelbase: 2.57
+    rear_axle_offset: 1.29
+    # the e4 lane path starts ~6 m ahead of base_link (~7.3 m from the rear axle), so any
+    # look_ahead shorter than that just aims at the first waypoint
+    look_ahead: 7.5
+    # LOW for first tests. Raise only after the car holds the lane at this speed.
+    desired_speed: 1.5
+    max_speed: 3.0
+    max_lat_accel: 1.0
+    hold_speed: 0.8
+    max_accel: 0.5
+    # lane-loss watchdog (CONTEXT: hold last path ~0.5 s and slow, then stop)
+    path_fresh_timeout: 0.3
+    path_hold_timeout: 0.5
+    # '' until the stop-sign / pedestrian logic publishes a Float32 speed limit
+    speed_limit_topic: ''
+    speed_limit_timeout: 0.5
+    max_stop_brake: 0.7
+    stop_ramp_duration: 1.5
+    hold_brake: 0.6
+    # kick-start only runs on the e2 (lane_pure_pursuit checks vehicle_name)
+    kick_start_accel: 0.3
+    kick_start_duration: 1.0
+    kick_start_speed_threshold: 0.10
+    pid:
+      kp: 0.6
+      ki: 0.0
+      kd: 0.1
+      wg: 10.0
+    filter:
+      cutoff: 1.2
+      fs: 30.0
+      order: 4

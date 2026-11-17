@@ -15,7 +15,7 @@ import sys
 import cv2
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from run_on_bag import bag_images  # noqa: E402
+from run_on_bag import add_camera_args, camera_frames, resolve_camera_args  # noqa: E402
 from gem_lane_detection.classical import detect_lane_pixels  # noqa: E402
 
 
@@ -24,10 +24,11 @@ def main():
     ap.add_argument("bag")
     ap.add_argument("--out", default=os.path.join("data", "track"))
     ap.add_argument("--every", type=int, default=10)
-    ap.add_argument("--topic", default="/zed/zed_node/rgb/image_rect_color")
+    add_camera_args(ap)  # --vehicle e4: OAK topic, undistorted + resized like the node sees it
     ap.add_argument("--horizon-row", type=int, default=190,
                     help="zero the pseudo-label above this row (sky / buildings)")
     args = ap.parse_args()
+    resolve_camera_args(args)
 
     img_dir = os.path.join(args.out, "images")
     mask_dir = os.path.join(args.out, "masks")
@@ -36,7 +37,7 @@ def main():
 
     bag_name = os.path.basename(os.path.normpath(args.bag))
     n = 0
-    for i, (_, img) in enumerate(bag_images(args.bag, args.topic)):
+    for i, (_, img) in enumerate(camera_frames(args)):
         if i % args.every:
             continue
         name = f"{bag_name}_{i:05d}.png"

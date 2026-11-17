@@ -1,0 +1,28 @@
+lane_detection:
+  ros__parameters:
+    # e4 front camera: OAK-D (depthai_ros_driver, started by basic_launch sensor_init on the e4)
+    image_topic: /oak/rgb/image_raw
+    # image_raw is NOT rectified: undistort with the OAK's factory calibration first
+    undistort: true
+    camera_info_topic: /oak/rgb/camera_info
+    # the classical detector's kernel sizes were tuned on 640x360 ZED frames; must match the
+    # --resize-width given to scripts/generate_bev_config.py
+    resize_width: 640
+    # generated from an e4 bag:
+    #   python3 scripts/generate_bev_config.py --vehicle e4 --bag <bag> --resize-width 640
+    bev_config: bev_config_e4.json
+    detector: classical
+    # SimpleENet weights are trained on e2 ZED frames; fine-tune on e4 frames before trusting enet
+    model_in_channels: 1
+    frame_id: base_link
+    lane_width: 3.5
+    lane_width_alpha: 0.05
+    smoothing: 5
+    max_misses: 10
+    waypoint_spacing: 0.5
+    # the OAK sits higher and pitched less than the e2 ZED, so the blind zone is longer
+    # (~5.6 m with the nominal level URDF pose). Set this to the bev_near the generator prints;
+    # the node clamps it up to bev_near anyway.
+    min_ahead: 6.0
+    max_ahead: 14.0
+    publish_debug: true
