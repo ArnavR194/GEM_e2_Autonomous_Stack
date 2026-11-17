@@ -13,6 +13,8 @@ import json
 import os
 import sys
 
+import csv
+
 import cv2
 import numpy as np
 from mcap.reader import make_reader
@@ -61,6 +63,9 @@ def main():
     args = ap.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
+    csv_file = open(os.path.join(args.out, "diag.csv"), "w", newline="")
+    writer = csv.writer(csv_file)
+    writer.writerow(["frame", "mode", "lane_width", "n_left", "n_right", "far_left", "far_right", "rejected"])
     with open(args.bev_config) as f:
         est = LaneEstimator(json.load(f), lane_width=args.lane_width)
 
@@ -78,6 +83,13 @@ def main():
         mask = segment(img)
         out = est.update(mask)
         counts[out["mode"]] += 1
+        d = out.get("diag", {})
+        writer.writerow([
+            i, out["mode"], f"{out['lane_width']:.3f}",
+            d.get("n_left"), d.get("n_right"),
+            d.get("far_left"), d.get("far_right"),
+            ";".join(d.get("rejected", []))
+        ])
         if i % args.every:
             continue
         fits = [out["left_fit"], out["center_fit"], out["right_fit"]]
@@ -92,7 +104,7 @@ def main():
 
     total = sum(counts.values())
     print(f"{total} frames: " + ", ".join(f"{k} {v} ({100 * v / total:.0f}%)" for k, v in counts.items()))
-
+    csv_file.close()
 
 if __name__ == "__main__":
     main()

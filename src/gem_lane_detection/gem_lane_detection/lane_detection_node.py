@@ -108,6 +108,8 @@ class LaneDetectionNode(Node):
 
         if self._publish_debug and self._debug_pub.get_subscription_count() > 0:
             self._debug_pub.publish(self._debug_image(image, out, msg.header))
+        
+        self.get_logger().info(f"{out['mode']} {out['diag']}", throttle_duration_sec=0.5)
 
     def _to_path(self, waypoints, stamp):
         path = Path()

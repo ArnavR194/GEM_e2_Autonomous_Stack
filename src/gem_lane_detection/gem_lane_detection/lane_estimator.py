@@ -59,6 +59,16 @@ class LaneEstimator:
     def _bottom_col(self, fit):
         return float(np.polyval(fit, self.bev_h - 1))
 
+    def _far_x(self, ret, fit):
+        """Forward distance (m) of the topmost pixel actually used by this fit."""
+        inds = ret["left_lane_inds"] if fit is ret["left_fit"] else ret["right_lane_inds"]
+        return float(self.px_to_m(0, ret["nonzeroy"][inds].min())[0])
+
+    @staticmethod
+    def _nearest(a, b):
+        d = np.linalg.norm(a[:, None, :] - b[None, :, :], axis=2)
+        return d.min(axis=1), d.argmin(axis=1)
+
     # ---- main entry point -----------------------------------------------------------------
     def update(self, mask):
         """
@@ -66,7 +76,7 @@ class LaneEstimator:
         Returns dict with
           'waypoints': (N, 2) array of (x fwd, y left) in metres, or None if the lane is lost
           'left_fit', 'right_fit', 'center_fit': BEV-pixel polynomials (may be None)
-          'binary_warped', 'ret', 'Minv', 'lane_width', 'mode' for debugging
+          'binary_warped', 'ret', 'Minv', 'lane_width', 'mode', 'diag' for debugging
         """
         binary_warped, self.M, self.Minv = perspective_transform(
             mask, self.src, (self.bev_h, self.bev_w))
@@ -80,33 +90,67 @@ class LaneEstimator:
             left_base = right_base - lane_px
         if right_base is None and left_base is not None:
             right_base = left_base + lane_px
-        # cold start (both None): lane_fit searches the left / right halves of the BEV
+
+        # Keep search radius tight so missing inner paint doesn't reach outside the track
         ret = lane_fit(binary_warped, left_base=left_base, right_base=right_base,
                        base_search=max(0.35 * lane_px, 30))
 
+        diag = {"n_left": 0, "n_right": 0, "far_left": None, "far_right": None, "rejected": []}
         left_fit = ret["left_fit"] if ret else None
         right_fit = ret["right_fit"] if ret else None
-        if left_fit is not None and right_fit is not None and not self._plausible_pair(left_fit, right_fit):
-            # lines cross or diverge: keep the one backed by more pixels
-            if len(ret["left_lane_inds"]) >= len(ret["right_lane_inds"]):
-                right_fit = None
-            else:
-                left_fit = None
+        if ret is None:
+            diag["rejected"].append("no_fit")
+        else:
+            diag["n_left"] = len(ret["left_lane_inds"])
+            diag["n_right"] = len(ret["right_lane_inds"])
+
+        # 1. Reject massive off-track gray blobs / curbs (real painted lines are < ~3500 px)
+        MAX_LINE_PIX = 3800
+        if left_fit is not None and diag["n_left"] > MAX_LINE_PIX:
+            diag["rejected"].append("blob_left")
+            left_fit = None
+        if right_fit is not None and diag["n_right"] > MAX_LINE_PIX:
+            diag["rejected"].append("blob_right")
+            right_fit = None
+
+        # observed extent per fit; keyed by object id so it survives side relabelling
+        far = {id(f): self._far_x(ret, f) for f in (left_fit, right_fit) if f is not None}
+
+        # 2. Re-label single-line detections by matching previous frame's side
         left_fit, right_fit = self._assign_sides(left_fit, right_fit)
 
-        # the car is in its lane, so its left line is on its left within about a lane width (and
-        # likewise right). Anything else belongs to a neighbouring lane: drop it and forget its
-        # history so the next search is not seeded there.
+        # 3. Reject lines outside ego-lane bounds and immediately reset history so noise isn't seeded
         for side, fit in (("left", left_fit), ("right", right_fit)):
             if fit is not None and not self._in_own_lane(fit, side):
+                diag["rejected"].append(f"own_{side}")
                 (self.left if side == "left" else self.right).reset()
                 if side == "left":
                     left_fit = None
                 else:
                     right_fit = None
 
+        # 4. Pair check: if lines cross/diverge, keep the one closest to its geometric prior
         if left_fit is not None and right_fit is not None:
-            self._update_lane_width(left_fit, right_fit)
+            x_common = min(far[id(left_fit)], far[id(right_fit)])
+            if not self._plausible_pair(left_fit, right_fit, x_common):
+                diag["rejected"].append("pair")
+                exp_l = self._bottom_col(prev_l) if prev_l is not None else (self.bev_w / 2 - 0.5 * lane_px)
+                exp_r = self._bottom_col(prev_r) if prev_r is not None else (self.bev_w / 2 + 0.5 * lane_px)
+                err_l = abs(self._bottom_col(left_fit) - exp_l)
+                err_r = abs(self._bottom_col(right_fit) - exp_r)
+                if err_l <= err_r:
+                    right_fit = None
+                else:
+                    left_fit = None
+
+        far_l = far.get(id(left_fit)) if left_fit is not None else None
+        far_r = far.get(id(right_fit)) if right_fit is not None else None
+        seen = [f for f in (far_l, far_r) if f is not None]
+        x_cap = min(seen) + 0.5 if seen else None
+        diag["far_left"], diag["far_right"] = far_l, far_r
+
+        if left_fit is not None and right_fit is not None:
+            self._update_lane_width(left_fit, right_fit, x_cap)
 
         for line, fit in ((self.left, left_fit), (self.right, right_fit)):
             if fit is not None:
@@ -114,76 +158,108 @@ class LaneEstimator:
             else:
                 line.miss(self.max_misses)
 
-        # only trust a line for steering if it was seen in this frame
-        sm_l = self.left.get_fit() if left_fit is not None else None
-        sm_r = self.right.get_fit() if right_fit is not None else None
+        # 5. Bridge 1-2 frame dashed-line gaps using smoothed history without holding onto stale tracks
+        MAX_COAST = 2
+        sm_l = self.left.get_fit() if (left_fit is not None or self.left.misses <= MAX_COAST) else None
+        sm_r = self.right.get_fit() if (right_fit is not None or self.right.misses <= MAX_COAST) else None
+
+        if x_cap is None and (sm_l is not None or sm_r is not None):
+            x_cap = self.max_ahead
 
         out = {
             "left_fit": sm_l, "right_fit": sm_r, "center_fit": None,
             "binary_warped": binary_warped, "ret": ret, "Minv": self.Minv,
             "lane_width": self.lane_width, "waypoints": None, "mode": "lost",
+            "diag": diag,
         }
         if sm_l is not None and sm_r is not None:
             out["mode"] = "both"
-            out["center_fit"] = (sm_l + sm_r) / 2
-            out["waypoints"] = self._sample_center(*self._fit_points(out["center_fit"]))
+            out["center_fit"] = (sm_l + sm_r) / 2  # debug drawing only
+            out["waypoints"] = self._sample_center(*self._center_from_both(sm_l, sm_r, x_cap), x_cap)
         elif sm_l is not None or sm_r is not None:
             out["mode"] = "left" if sm_l is not None else "right"
-            x, y = self._offset_line(sm_l if sm_l is not None else sm_r, is_left=sm_l is not None)
-            out["waypoints"] = self._sample_center(x, y)
+            fit = sm_l if sm_l is not None else sm_r
+            out["waypoints"] = self._sample_center(*self._offset_line(fit, sm_l is not None, x_cap), x_cap)
         return out
 
     # ---- helpers --------------------------------------------------------------------------
     def _assign_sides(self, left_fit, right_fit):
         """
-        lane_fit labels lines by where its search started. When only one line was found,
-        re-label it by matching the bottom column to the previous frame's lines.
+        Never let a single-line detection jump across the vehicle centerline
+        and overwrite the opposite side's history.
         """
         if (left_fit is None) == (right_fit is None):
             return left_fit, right_fit
+
         fit = left_fit if left_fit is not None else right_fit
         col = self._bottom_col(fit)
-        prev_l, prev_r = self.left.get_fit(), self.right.get_fit()
-        d_l = abs(col - self._bottom_col(prev_l)) if prev_l is not None else np.inf
-        d_r = abs(col - self._bottom_col(prev_r)) if prev_r is not None else np.inf
-        if np.isinf(d_l) and np.isinf(d_r):
-            # no history: a line left of the car's centre is the left line
-            is_left = col < self.bev_w / 2
-        else:
-            is_left = d_l < d_r
-        return (fit, None) if is_left else (None, fit)
+        mid = self.bev_w / 2.0
 
-    def _in_own_lane(self, fit, side, inside=0.15, outside=0.85):
+        # Check lateral position at bottom of BEV (positive y = left of car, negative y = right of car)
+        _, y_m = self.px_to_m(col, float(self.bev_h - 1))
+
+        prev_l, prev_r = self.left.get_fit(), self.right.get_fit()
+        dl = abs(col - self._bottom_col(prev_l)) if prev_l is not None else float("inf")
+        dr = abs(col - self._bottom_col(prev_r)) if prev_r is not None else float("inf")
+        tol = 0.35 * (self.lane_width / self.Sx)
+
+        if dl < tol and dl < dr and y_m > -0.25 * self.lane_width:
+            return fit, None
+        if dr < tol and dr < dl and y_m < 0.25 * self.lane_width:
+            return None, fit
+
+        # Cold-start / no prior: assign strictly by which side of the vehicle center it lies on
+        if y_m >= 0.0:
+            return fit, None
+        return None, fit
+    def _in_own_lane(self, fit, side, inside=0.25, outside=0.72):
         """
-        Lateral offset of the line at the BEV's near edge, measured outward from the car's centre
-        line, must be within [-inside, outside] lane widths. Allows the car to sit up to ~0.35 lane
-        widths off-centre (or on the line) without accepting the neighbouring lane's lines.
+        Car center to lane line is ~0.50 lane widths when centered.
+        inside=0.25 allows crossing up to 0.25w over the line;
+        outside=0.72 blocks parallel curbs/gray objects outside the track (~0.85w - 1.2w+).
         """
-        _, y_left = self.px_to_m(self._bottom_col(fit), self.bev_h - 1)
+        eval_row = max(0.0, float(self.m_to_row(self.near + 0.5)))
+        slope = abs(2 * fit[0] * eval_row + fit[1])
+        if slope > 1.2:
+            return True
+        _, y_left = self.px_to_m(float(np.polyval(fit, eval_row)), eval_row)
         offset = y_left if side == "left" else -y_left
         return -inside * self.lane_width <= offset <= outside * self.lane_width
 
-    def _plausible_pair(self, left_fit, right_fit, lo=0.5, hi=1.6):
-        """Both lines must stay roughly a lane width apart over the waypoint range."""
-        rows = self.m_to_row(np.linspace(self.near, self.max_ahead, 10))
-        width = (np.polyval(right_fit, rows) - np.polyval(left_fit, rows)) * self.Sx
-        return bool(np.all(width > lo * self.lane_width) and np.all(width < hi * self.lane_width))
+    def _fit_points(self, fit, step=0.1, x_max=None):
+        """Dense (x fwd, y left) samples of a BEV polynomial, from the BEV's near edge outwards."""
+        top = self.max_ahead + 1.0 if x_max is None else min(max(x_max, self.near + 0.5), self.max_ahead + 1.0)
+        xs = np.arange(self.near, top + 1e-6, step)
+        rows = self.m_to_row(xs)
+        return self.px_to_m(np.polyval(fit, rows), rows)
 
-    def _update_lane_width(self, left_fit, right_fit):
-        rows = self.m_to_row(np.linspace(self.near, min(self.near + 4.0, self.max_ahead), 10))
-        width = np.median(np.polyval(right_fit, rows) - np.polyval(left_fit, rows)) * self.Sx
+    def _pair_widths(self, left_fit, right_fit, x_max):
+        """Distance from each point on the left line to the nearest point on the right line (m)."""
+        l = np.stack(self._fit_points(left_fit, x_max=x_max), axis=1)
+        r = np.stack(self._fit_points(right_fit, x_max=x_max), axis=1)
+        return self._nearest(l, r)[0]
+
+    def _plausible_pair(self, left_fit, right_fit, x_max, lo=0.65, hi=1.35):
+        """Compare lateral y-separation at matching forward x-coordinates."""
+        if self._bottom_col(right_fit) <= self._bottom_col(left_fit):  # crossed (col 0 = left)
+            return False
+        top = min(max(x_max, self.near + 1.0), self.max_ahead)
+        xs = np.arange(self.near, top + 1e-6, 0.25)
+        rows = self.m_to_row(xs)
+        _, yl = self.px_to_m(np.polyval(left_fit, rows), rows)
+        _, yr = self.px_to_m(np.polyval(right_fit, rows), rows)
+        widths = yl - yr
+        p10, p90 = np.percentile(widths, [10, 90])
+        return bool(p10 > lo * self.lane_width and p90 < hi * self.lane_width)
+        
+    def _update_lane_width(self, left_fit, right_fit, x_max):
+        width = float(np.median(self._pair_widths(left_fit, right_fit, min(self.near + 4.0, x_max))))
         if abs(width - self.lane_width_prior) <= self.lane_width_tol * self.lane_width_prior:
             self.lane_width += self.lane_width_alpha * (width - self.lane_width)
 
-    def _fit_points(self, fit, step=0.1):
-        """Dense (x fwd, y left) samples of a BEV polynomial, from the BEV's near edge outwards."""
-        xs = np.arange(self.near, max(self.max_ahead, self.near) + 1.0 + 1e-6, step)
-        cols = np.polyval(fit, self.m_to_row(xs))
-        return self.px_to_m(cols, self.m_to_row(xs))
-
-    def _offset_line(self, fit, is_left):
+    def _offset_line(self, fit, is_left, x_max=None):
         """Shift a single lane line by half the lane width along its normal toward the centre."""
-        x, y = self._fit_points(fit)
+        x, y = self._fit_points(fit, x_max=x_max)
         dx, dy = np.gradient(x), np.gradient(y)
         norm = np.hypot(dx, dy)
         # unit normal pointing to the right of the direction of travel: (dy, -dx)
@@ -192,13 +268,21 @@ class LaneEstimator:
         half = self.lane_width / 2
         return x + sign * half * nx, y + sign * half * ny
 
-    def _sample_center(self, x, y):
+    def _center_from_both(self, fl, fr, x_max):
+        """Offset each line inward by half a width and average."""
+        xl, yl = self._offset_line(fl, True, x_max)
+        xr, yr = self._offset_line(fr, False, x_max)
+        _, j = self._nearest(np.stack((xl, yl), 1), np.stack((xr, yr), 1))
+        return 0.5 * (xl + xr[j]), 0.5 * (yl + yr[j])
+
+    def _sample_center(self, x, y, x_cap=None):
         """Resample a dense centreline to waypoints `spacing` m apart (arc length), within range."""
         seg = np.hypot(np.diff(x), np.diff(y))
         s = np.concatenate(([0.0], np.cumsum(seg)))
         s_new = np.arange(0.0, s[-1], self.spacing)
         xs, ys = np.interp(s_new, s, x), np.interp(s_new, s, y)
-        keep = (xs >= self.min_ahead - 1e-6) & (xs <= self.max_ahead + 1e-6)
+        hi = self.max_ahead if x_cap is None else min(self.max_ahead, x_cap)
+        keep = (xs >= self.min_ahead - 1e-6) & (xs <= hi + 1e-6)
         if keep.sum() < 2:
             return None
         return np.stack((xs[keep], ys[keep]), axis=1)

@@ -122,23 +122,18 @@ def _nearest_peak(histogram, lo, hi, centre, min_count, smooth=9):
     return lo + a + int(np.argmax(histogram[lo + a:lo + b]))
 
 
-def lane_fit(binary_warped, nwindows=20, margin=25, minpix=10, min_fit_pix=50,
-             left_base=None, right_base=None, base_search=60, min_peak=15):
+def lane_fit(binary_warped, nwindows=20, margin=30, minpix=10, min_fit_pix=50,
+             left_base=None, right_base=None, base_search=60, min_peak=12):
     """
     Finds lane lines using a sliding window approach with:
     1. Momentum-based tracking (handles dashed paint / gaps).
     2. Overlap prevention (windows physically cannot cross).
     3. Either line may be missing.
-
-    left_base / right_base: expected column of each line at the bottom of the BEV
-    (e.g. from the previous frame). When given, the start is searched only within
-    +-base_search px of it; otherwise the peak nearest the centre in the left / right half is used.
-
-    Returns None if neither line was found, else a dict where 'left_fit' / 'right_fit'
-    are np.polyfit coefficients (x = A*y^2 + B*y + C, BEV pixels) or None.
+    4. Wide-blob rejection inside each window slice so off-track gray patches are ignored.
     """
     height, width = binary_warped.shape[:2]
-    histogram = np.sum(binary_warped[height // 2:, :] > 0, axis=0)
+    # Search bottom 75% so dashed-line gaps near the bottom edge still seed properly  # <-- CHANGED
+    histogram = np.sum(binary_warped[height // 4:, :] > 0, axis=0)
 
     midpoint = width // 2
     if left_base is not None:
@@ -181,10 +176,15 @@ def lane_fit(binary_warped, nwindows=20, margin=25, minpix=10, min_fit_pix=50,
                          (nonzeroy >= win_y_low) & (nonzeroy <= win_y_high)).nonzero()[0]
 
             if len(good_inds) > minpix:
-                new_x = int(np.mean(nonzerox[good_inds]))
-                momentum = int(0.6 * (new_x - x_current) + 0.4 * momentum)
-                x_current = new_x
-                inds_all.append(good_inds)
+                xs_win = nonzerox[good_inds]
+                # Reject wide gray blobs/patches inside a window slice (a lane stripe is narrow)  # <-- CHANGED
+                if (xs_win.max() - xs_win.min()) > 28:
+                    x_current += momentum
+                else:
+                    new_x = int(np.mean(xs_win))
+                    momentum = int(0.6 * (new_x - x_current) + 0.4 * momentum)
+                    x_current = new_x
+                    inds_all.append(good_inds)
             else:
                 x_current += momentum
             centres.append(x_current)
@@ -227,7 +227,6 @@ def lane_fit(binary_warped, nwindows=20, margin=25, minpix=10, min_fit_pix=50,
     }
 
     return ret
-
 
 def final_viz(undist, fits, m_inv, bev_size, colors=None):
     """
