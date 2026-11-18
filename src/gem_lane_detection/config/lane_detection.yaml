@@ -1,6 +1,6 @@
 lane_detection:
   ros__parameters:
-    image_topic: /zed/zed_node/rgb/image_rect_color
+    image_topic: /oak/rgb/image_rect/compressed
     # "classical" (white-paint threshold, no training needed) or "enet" (SimpleENet from MP1)
     detector: classical
     # default: models/simple_enet_gray_track.pth (grayscale, fine-tuned on track_run_1, val lane IoU 0.77)
