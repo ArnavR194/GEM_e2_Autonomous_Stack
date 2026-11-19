@@ -22,6 +22,12 @@ lane_pure_pursuit:
     # steering-wheel degrees are not sent, so the wheels do not hunt before the car moves
     standstill_speed: 0.2
     standstill_steer_deadband: 5.0
+    # curve steering gain, learned in steady turns from the car's offset to the path: stops it
+    # settling outside the loops when it turns less than commanded. 0 = off. Watch
+    # /lane_control/steer_gain (should settle; values near the limits mean something else is off)
+    steer_gain_rate: 0.15
+    steer_gain_min: 0.8
+    steer_gain_max: 1.5
     # '' until the stop-sign / pedestrian logic publishes a Float32 speed limit
     speed_limit_topic: ''
     speed_limit_timeout: 0.5

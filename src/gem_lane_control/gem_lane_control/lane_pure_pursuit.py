@@ -11,6 +11,12 @@ brake ramp, gear-shift-needs-brake rule. Changed:
     then brake to a stop. A fixed 0.5 s window left the car stopped on curves, where a stationary
     car never sees the lane again
   * at a standstill, small steering changes are held (deadband) so the wheels do not hunt
+  * in steady turns, a learned gain scales the front wheel angle so the car does not settle
+    outside the curve when it turns less than commanded (SteerGainAdapter)
+  * FORWARD is engaged automatically after enable: hold the brake, shift once PACMod reports more
+    than 50% brake, release (stop() already did this; drive() used to wait for the operator to
+    pull the joystick brake past 50%, so the car sat in neutral for minutes)
+  * while enabled but not moving for more than a few seconds, the reason is logged
   * the joystick brake is ignored while it reads exactly 0.5 before the trigger was ever moved
     (Linux reports an untouched trigger as 0.0, which joystick_command maps to 50% brake)
   * when stopped, hold the brake in FORWARD instead of shifting to NEUTRAL (re-shifting needs
@@ -32,8 +38,9 @@ from geometry_msgs.msg import PointStamped
 from pacmod2_msgs.msg import (PositionWithSpeed, VehicleSpeedRpt, GlobalCmd, SystemCmdFloat,
                               SystemCmdInt, GlobalRpt, SystemRptFloat, SystemRptInt)
 
-from .pure_pursuit_core import (PID, OnlineFilter, PathMemory, pure_pursuit_steer,
-                                curvature_speed_limit, steer2front)
+from .pure_pursuit_core import (PID, OnlineFilter, PathMemory, SteerGainAdapter,
+                                cross_track_error, curvature_speed_limit, front2steer,
+                                pure_pursuit_steer, steer2front)
 
 FORWARD, NEUTRAL = 3, 2
 
@@ -63,6 +70,11 @@ class LanePurePursuit(Node):
         # (steering-wheel degrees) are not sent, so the wheels do not hunt while parked
         self.declare_parameter('standstill_speed', 0.2)
         self.declare_parameter('standstill_steer_deadband', 5.0)
+        # curve steering gain: learned in steady turns from the car's offset to the path, so it
+        # does not settle outside the loops if it turns less than commanded. 0 = off (gain 1)
+        self.declare_parameter('steer_gain_rate', 0.15)
+        self.declare_parameter('steer_gain_min', 0.8)
+        self.declare_parameter('steer_gain_max', 1.5)
         # optional speed limit from the stop-sign / pedestrian logic ('' = not used)
         self.declare_parameter('speed_limit_topic', '')
         self.declare_parameter('speed_limit_timeout', 0.5)
@@ -98,6 +110,8 @@ class LanePurePursuit(Node):
         self.memory = PathMemory(self.wheelbase, p('path_fresh_timeout'), p('coast_distance'))
         self.standstill_speed = p('standstill_speed')
         self.standstill_deadband = p('standstill_steer_deadband')
+        self.steer_gain = SteerGainAdapter(rate=p('steer_gain_rate'), lo=p('steer_gain_min'),
+                                           hi=p('steer_gain_max'))
         self.speed_limit_timeout = p('speed_limit_timeout')
         self.max_stop_brake = p('max_stop_brake')
         self.ramp_duration = p('stop_ramp_duration')
@@ -141,6 +155,8 @@ class LanePurePursuit(Node):
         self.state_pub = self.create_publisher(String, '/lane_control/state', 10)
         self.steer_debug_pub = self.create_publisher(Float32, '/lane_control/steering_wheel_deg', 10)
         self.speed_target_pub = self.create_publisher(Float32, '/lane_control/target_speed', 10)
+        self.gain_pub = self.create_publisher(Float32, '/lane_control/steer_gain', 10)
+        self.xte_pub = self.create_publisher(Float32, '/lane_control/cross_track', 10)
 
         # Commands
         self.global_cmd = GlobalCmd(enable=False, clear_override=True, ignore_override=False)
@@ -156,6 +172,7 @@ class LanePurePursuit(Node):
         self.steer_rpt_time = None
         self.last_tick = None
         self.brake_touched = False
+        self.still_since = None        # when the car (enabled) last started standing still
         self.pacmod_enable = False
         self.pacmod_override_active = False
         self.brake_value = 0.0
@@ -284,7 +301,7 @@ class LanePurePursuit(Node):
             pt.point.y = float(target[1])
             self.target_point_pub.publish(pt)
 
-    def compute(self):
+    def compute(self, dt=0.0):
         """
         Steering and target speed for this tick, without commanding anything.
         Returns (state, steer_deg or None, target, target_speed).
@@ -297,6 +314,13 @@ class LanePurePursuit(Node):
         cmd = pure_pursuit_steer(path, self.speed, self.look_ahead, self.wheelbase, self.rear_axle_offset)
         if cmd is None:
             return "stop_no_path_ahead", None, None, 0.0
+        # learn the curve steering gain only from camera paths (not the remembered one)
+        xte = cross_track_error(path) if state == "track" else None
+        gain = self.steer_gain.update(xte, cmd["curvature"], self.speed, dt if state == "track" else 0.0)
+        if xte is not None:
+            self.xte_pub.publish(Float32(data=float(xte)))
+        self.gain_pub.publish(Float32(data=float(gain)))
+        cmd["steering_wheel_deg"] = front2steer(cmd["front_wheel_deg"] * gain)
 
         target_speed = curvature_speed_limit(cmd["curvature"], self.max_lat_accel, self.desired_speed)
         if state == "coast":
@@ -310,12 +334,12 @@ class LanePurePursuit(Node):
     # ---- main loop --------------------------------------------------------------------------
     def control_loop(self):
         now = self.now_sec()
-        if self.last_tick is not None:
-            # carry the remembered path along with the car (no-op while a fresh path arrives)
-            self.memory.advance(self.speed, self.front_wheel_rad(), now - self.last_tick)
+        dt = 0.0 if self.last_tick is None else now - self.last_tick
         self.last_tick = now
+        # carry the remembered path along with the car (no-op while a fresh path arrives)
+        self.memory.advance(self.speed, self.front_wheel_rad(), dt)
 
-        state, steer_deg, target, target_speed = self.compute()
+        state, steer_deg, target, target_speed = self.compute(dt)
         if steer_deg is not None:
             current = math.degrees(self.steer_cmd.angular_position)
             parked = abs(self.speed) < self.standstill_speed
@@ -342,7 +366,7 @@ class LanePurePursuit(Node):
             self.accel_pub.publish(self.accel_cmd)
             self.turn_cmd.command = 3
             self.turn_pub.publish(self.turn_cmd)
-            self.get_logger().warn('Joystick enabled, Pacmod enabled, forward gear engaged')
+            self.get_logger().warn('Joystick enabled, Pacmod enabled; engaging FORWARD next')
 
         elif joy_enable == 0 and self.pacmod_enable:
             # joystick disable when vehicle enabled
@@ -362,6 +386,37 @@ class LanePurePursuit(Node):
             self.steer_pub.publish(self.steer_cmd)
             self.global_cmd.enable = True
             self.global_pub.publish(self.global_cmd)
+            self.explain_standstill(now, state, target_speed)
+        else:
+            self.still_since = None
+
+    def explain_standstill(self, now, state, target_speed):
+        """Enabled but not moving for > 3 s: say why, every 3 s (the car otherwise just sits)."""
+        if abs(self.speed) > 0.1:
+            self.still_since = None
+            return
+        if self.still_since is None:
+            self.still_since = now
+            return
+        waited = now - self.still_since
+        if waited < 3.0:
+            return
+        if state == "stop_lane_lost":
+            why = ("no lane path: lane detection has not found the lane (or it was lost for more "
+                   "than coast_distance). Check /lane/path and /lane/debug_image")
+        elif state == "stop_speed_limit":
+            why = ("the stop logic requests speed 0 (FAILSAFE, stop sign or pedestrian): "
+                   "ros2 topic echo /behavior/status")
+        elif state.startswith("stop"):
+            why = f"{state}: the lane path has no point ahead of the car"
+        elif self.current_gear != FORWARD:
+            why = (f"engaging FORWARD: gear report {self.current_gear}, brake report "
+                   f"{self.current_brake:.2f} (needs > 0.50 to shift)")
+        else:
+            why = (f"in FORWARD, target {target_speed:.2f} m/s, throttle {self.accel_cmd.command:.2f}, "
+                   f"brake cmd {self.brake_cmd.command:.2f}, brake report {self.current_brake:.2f}"
+                   " - if throttle > 0.3 and brake ~0, the car should be moving: check PACMod")
+        self.get_logger().warn(f"Not moving for {waited:.0f} s: {why}", throttle_duration_sec=3.0)
 
     def stop(self, reason):
         """Ramp the brake up, hold it in FORWARD once stopped. Steering keeps its last command."""
@@ -390,14 +445,22 @@ class LanePurePursuit(Node):
             self.is_stopping = False
             self.get_logger().info("Lane back - resuming")
 
-        # Shifting gear to drive if not already in drive (needs brake > 50%)
+        # Engage FORWARD before anything else. PACMod only shifts with more than 50% brake, so hold
+        # the brake ourselves (as stop() does), shift once the brake report confirms it, and only
+        # then release and drive. No throttle meanwhile: in neutral it would only rev the motor.
         if self.current_gear != FORWARD:
-            self.get_logger().info(
-                f"Attempting to shift to FORWARD. Current brake: {self.current_brake:.2f}. "
-                "Press brake above 50% to proceed.", throttle_duration_sec=1.0)
+            self.accel_cmd.command = 0.0
+            self.brake_cmd.command = max(self.hold_brake, min(self.brake_value, 0.8))
+            self.accel_pub.publish(self.accel_cmd)
+            self.brake_pub.publish(self.brake_cmd)
             if self.current_brake > 0.50:
                 self.gear_cmd.command = FORWARD
                 self.gear_pub.publish(self.gear_cmd)
+            self.pid_speed.reset()
+            self.get_logger().info(
+                f"Engaging FORWARD: holding brake {self.brake_cmd.command:.2f}, brake report "
+                f"{self.current_brake:.2f}, gear report {self.current_gear}", throttle_duration_sec=1.0)
+            return
 
         speed_error = target_speed - self.speed
         if abs(speed_error) < 0.05:

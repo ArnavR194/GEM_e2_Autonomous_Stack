@@ -24,8 +24,10 @@ ros2 bag play ros_bags/track_run_1 --clock          # another terminal
 ros2 launch gem_lane_control lane_following.launch.py                    # classical detector
 ros2 launch gem_lane_control lane_following.launch.py detector:=enet     # SimpleENet
 ros2 launch gem_lane_control lane_following.launch.py stop_signs:=true   # + stop at stop signs
-# LB+RB on the joystick to enable PACMod, then pull the brake trigger past 50% to shift to
-# FORWARD; release and it drives. LB to disengage; grabbing the wheel or pedals also disengages
+# LB+RB on the joystick to enable PACMod. The controller then holds the brake, shifts to
+# FORWARD by itself (PACMod needs > 50% brake to shift) and drives off within ~1 s.
+# LB to disengage; grabbing the wheel or pedals also disengages.
+# Enabled but not moving for > 3 s: the controller logs why ("Not moving for N s: ...").
 ```
 
 `dbw_joystick` starts `pacmod2_game_control` (manual joystick driving), which publishes its own
@@ -69,6 +71,20 @@ tests.
    lookahead circle. Then `κ = 2 sin α / ld`, `δ = atan(L κ)`, mapped to a steering-wheel angle with
    `front2steer` and clamped to ±35° at the wheels. All of this is the same maths as
    `gem_gnss_control`.
+   **Curve steering gain:** in a steady turn the front-wheel angle is multiplied by a gain that is
+   learned from how far the car sits from the path (`SteerGainAdapter`, `/lane_control/steer_gain`,
+   `/lane_control/cross_track`). Pure pursuit has no integral action, so a car that turns less
+   than commanded settles outside the curve: in a closed-loop simulation of the ~5 m loops, 0.4 m
+   outside at 90% of the commanded turn and 0.8 m at 80%, with the same result for any lookahead
+   from 3 to 6 m. With the gain (rate 0.15) the offset is gone by the second lap and the first lap
+   is never worse. It learns only after the curvature has been steady for 1.5 s, because the
+   camera can't see the first 3 m and entering a loop the cross-track estimate is off by up to
+   1 m. It cannot correct a centreline that lane detection places wrongly.
+
+   **Lookahead:** 5 m from the rear axle (more only above 2.5 m/s). A longer lookahead does not
+   fix outward drift: it cuts the corner in transitions and makes the drift worse (offset grows
+   with lookahead squared). Anything under ~3.9 m behaves the same, because the camera path starts
+   3 m ahead of `base_link`.
 3. **Target speed:** `min(desired_speed, √(a_lat_max / |κ|), hold speed, external limit)`. It
    slows for the loops and brakes gently if the car is more than 0.3 m/s over.
 4. **Speed PID, Butterworth filter and e2 kick-start:** unchanged from `gem_gnss_control`.

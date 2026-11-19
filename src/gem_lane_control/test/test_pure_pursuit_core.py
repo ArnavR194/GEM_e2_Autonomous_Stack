@@ -6,8 +6,8 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from gem_lane_control.pure_pursuit_core import (  # noqa: E402
-    PathMemory, curvature_speed_limit, find_target, front2steer,
-    lookahead_distance, pure_pursuit_steer, steer2front,
+    PathMemory, SteerGainAdapter, cross_track_error, curvature_speed_limit, find_target,
+    front2steer, lookahead_distance, pure_pursuit_steer, steer2front,
 )
 
 WB, OFF = 1.75, 0.87
@@ -122,3 +122,38 @@ def test_memory_moves_path_with_the_car_on_a_curve():
 
 def test_path_entirely_behind_returns_none():
     assert pure_pursuit_steer(straight() - [20, 0], 1.0, 5.0, WB, OFF) is None
+
+
+def _arc_ahead(R, offset, left=True):
+    """Lane-centre arc of radius R seen from a car `offset` m outside it, heading along it."""
+    sgn = 1.0 if left else -1.0
+    c = np.array([0.0, sgn * (R + offset)])           # centre of the loop
+    a = np.linspace(0.0, 1.2, 80)
+    pts = c + R * np.stack((np.sin(a), -sgn * np.cos(a)), axis=1)
+    return pts[pts[:, 0] >= 3.0]                       # the camera sees from 3 m
+
+
+def test_cross_track_error_on_a_loop():
+    # car 0.4 m outside a left loop: the path is 0.4 m to its LEFT
+    assert math.isclose(cross_track_error(_arc_ahead(5.0, 0.4)), 0.4, abs_tol=0.02)
+    assert math.isclose(cross_track_error(_arc_ahead(5.0, 0.4, left=False)), -0.4, abs_tol=0.02)
+    assert math.isclose(cross_track_error(straight(0.3)), 0.3, abs_tol=1e-6)
+
+
+def test_steer_gain_learns_only_in_a_steady_turn():
+    ad = SteerGainAdapter(rate=0.2, steady_time=1.5)
+    k = 1 / 5.0
+    for _ in range(20):                                # 1 s: not steady yet
+        ad.update(0.4, k, 1.5, 0.05)
+    assert ad.gain == 1.0
+    for _ in range(100):                               # car keeps sitting 0.4 m outside
+        ad.update(0.4, k, 1.5, 0.05)
+    assert ad.gain > 1.05                              # steers harder into the curve
+    g = ad.gain
+    for _ in range(100):                               # straight: no learning
+        ad.update(0.4, 0.0, 1.5, 0.05)
+    assert ad.gain == g
+    ad2 = SteerGainAdapter(rate=0.2, steady_time=0.0)
+    for _ in range(100):                               # outside a RIGHT curve: path is right (-)
+        ad2.update(-0.4, -k, 1.5, 0.05)
+    assert ad2.gain > 1.05
