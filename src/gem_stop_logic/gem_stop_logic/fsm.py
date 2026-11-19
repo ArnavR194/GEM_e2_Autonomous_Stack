@@ -38,6 +38,10 @@ class Config:
     sign_confirm_n: int = 5
     sign_cooldown_s: float = 5.0
     sign_absent_s: float = 2.0
+    # A roadside sign leaves the camera view before the car reaches its stop point. If it was
+    # last seen at most this far from the stop point, finish the approach on measured distance
+    # travelled (speed report x dt) instead of waiting forever for it to reappear.
+    sign_dead_reckon_m: float = 3.0
     required_pedestrians: int = 2
     ped_exit_frames: int = 3
     ped_exit_confirm_s: float = 0.3
@@ -107,6 +111,7 @@ class _Sign:
     stopped_since: Optional[float] = None
     hold_since: Optional[float] = None
     pedestrian_wait_started: bool = False
+    travelled_m: float = 0.0  # measured distance driven since the last range measurement
 
 
 @dataclass
@@ -188,6 +193,9 @@ class StopLogic:
                 return self._fault('missing/invalid obstacle distance')
             objects.append(detection)
 
+        if self._sign is not None:
+            self._sign.travelled_m += abs(speed_mps) * dt
+
         if frame.stamp != self._last_frame:
             if (self._last_frame is not None
                     and frame.stamp - self._last_frame > c.input_timeout_s):
@@ -200,10 +208,10 @@ class StopLogic:
         # Maintain sign obligations even while pedestrians have priority.
         sign = self._sign
         if sign is not None:
-            near = sign.remaining_m <= c.stop_tolerance_m
+            remaining = self._sign_remaining(sign, now)
+            near = remaining is not None and remaining <= c.stop_tolerance_m
             stationary = abs(speed_mps) <= c.stopped_speed_mps
-            visible = now - sign.last_seen <= c.input_timeout_s
-            if stationary and (sign.holding or (near and visible)):
+            if stationary and (sign.holding or near):
                 if sign.stopped_since is None:
                     sign.stopped_since = now
                 if now - sign.stopped_since >= c.stopped_confirm_s:
@@ -238,14 +246,17 @@ class StopLogic:
         if sign is not None:
             if sign.holding:
                 return self._decision(State.STOPPED_SIGN, 0.0, 'timed full stop')
-            if now - sign.last_seen > c.input_timeout_s:
+            remaining = self._sign_remaining(sign, now)
+            if remaining is None:
                 return self._decision(State.STOPPING_SIGN, 0.0,
                                       'latched sign lost; waiting for distance recovery')
             cap = math.sqrt(2 * c.decel_mps2
-                            * max(0.0, sign.remaining_m - c.stop_tolerance_m))
+                            * max(0.0, remaining - c.stop_tolerance_m))
             target = min(c.cruise_speed_mps, cap,
                          self._target + c.resume_accel_mps2 * dt)
-            return self._decision(State.STOPPING_SIGN, target, 'approaching stop point')
+            reason = ('approaching stop point' if now - sign.last_seen <= c.input_timeout_s
+                      else 'sign out of view; stopping on distance travelled')
+            return self._decision(State.STOPPING_SIGN, target, reason)
 
         target = min(c.cruise_speed_mps, self._target + c.resume_accel_mps2 * dt)
         state = State.CRUISE if target >= c.cruise_speed_mps else State.RESUME
@@ -279,12 +290,13 @@ class StopLogic:
             detection = signs[self._sign.track_id]
             self._sign.remaining_m = detection.forward_m - c.stop_standoff_m
             self._sign.last_seen = stamp
+            self._sign.travelled_m = 0.0
 
         sign = self._sign
+        remaining = None if sign is None else self._sign_remaining(sign, stamp)
         at_sign_stop = (sign is not None and abs(speed_mps) <= c.stopped_speed_mps
                         and (sign.holding
-                             or (sign.remaining_m <= c.stop_tolerance_m
-                                 and stamp - sign.last_seen <= c.input_timeout_s)))
+                             or (remaining is not None and remaining <= c.stop_tolerance_m)))
         if (at_sign_stop and not sign.pedestrian_wait_started
                 and any(d.kind == 'person' and d.forward_m <= c.detection_range_m
                         for d in objects)):
@@ -323,6 +335,21 @@ class StopLogic:
             if track_id not in observed_people and ped.blocking:
                 ped.exit_since = None
                 ped.exit_frames = 0
+
+    def _sign_remaining(self, sign, now):
+        """Distance left to the stop point, or None if it is unknown.
+
+        Visible (seen within input_timeout_s): the last range measurement, as before.
+        Out of view: last measurement minus measured distance travelled, but only if the sign
+        was last seen within sign_dead_reckon_m of the stop point. Elapsed time alone never
+        counts; a sign lost farther away must be seen again.
+        """
+        c = self.config
+        if now - sign.last_seen <= c.input_timeout_s:
+            return sign.remaining_m
+        if sign.remaining_m <= c.sign_dead_reckon_m:
+            return sign.remaining_m - sign.travelled_m
+        return None
 
     def _reset_timers(self):
         self._votes.clear()

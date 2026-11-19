@@ -18,6 +18,9 @@ stop_logic:
     sign_confirm_n: 5
     sign_cooldown_s: 5.0
     sign_absent_s: 2.0
+    # finish a sign approach on measured distance travelled if the sign leaves the camera view
+    # within this distance of the stop point (roadside signs exit the FOV when close)
+    sign_dead_reckon_m: 3.0
     # Once a pedestrian encounter starts, wait for two separate tracked crossings.
     # At a sign stop, relevant people waiting beside the path also start the wait.
     # With no relevant pedestrians, only the normal sign hold is required.

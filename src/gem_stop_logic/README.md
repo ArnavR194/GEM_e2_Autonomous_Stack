@@ -17,7 +17,7 @@ depth, drive PACMod, or change the GNSS controller.
 | --- | --- | --- |
 | `FAILSAFE` | 0, brake requested | Detection, lane, and speed inputs are valid and fresh; reevaluate retained obligations |
 | `CRUISE` | Configured cruise speed | Confirmed relevant sign, pedestrian in path, or input fault |
-| `STOPPING_SIGN` | Distance-limited speed; 0 if sign distance is lost | Near the stopping point and measured speed below threshold continuously for `stopped_confirm_s` |
+| `STOPPING_SIGN` | Distance-limited speed; 0 if sign distance is lost (unless last seen within `sign_dead_reckon_m` of the stop point, then distance travelled is used) | Near the stopping point and measured speed below threshold continuously for `stopped_confirm_s` |
 | `STOPPED_SIGN` | 0, brake requested | Full-stop hold lasts `sign_hold_s`, with valid inputs and no motion; any pedestrian obligation must also finish before resuming |
 | `YIELD_PEDESTRIANS` | 0, brake requested immediately | Required number of distinct tracked crossings, every entered track observed outside the path, then a clear corridor for `corridor_clear_s`; any pending sign hold must also finish |
 | `RESUME` | Increase target at `resume_accel_mps2` | Cruise speed reached, a new obligation, or an input fault |
@@ -151,7 +151,10 @@ absolute reported speed must be at most 0.05 m/s for 0.3 s before the default 3 
 hold starts. Motion restarts the hold. Invalid or stale inputs reset the timing
 without removing the obligation. If an approach loses its sign for more than
 0.5 s, request zero speed until that track's distance is recovered; elapsed time
-does not substitute for seeing the sign again. Once a valid full stop has begun,
+does not substitute for seeing the sign again. Exception: a roadside sign leaves the
+camera view before the car reaches the stop point. If it was last seen within
+`sign_dead_reckon_m` (3 m) of the stop point, the approach continues on measured
+distance travelled (reported speed x dt) and the stop can complete without it. Once a valid full stop has begun,
 the stationary hold can finish even if the sign leaves view.
 
 After service, that ID stays suppressed while it remains visible. It is eligible

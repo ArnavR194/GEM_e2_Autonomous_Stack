@@ -126,6 +126,12 @@ source install/setup.bash
 
 ## Run
 
+The launch file loads `config/pedestrian_sign_detection.yaml`, which currently sets `detect_people: false` (stop signs only). `ros2 run` without a params file uses the code defaults (people **and** signs). On the car, `ros2 launch gem_lane_control lane_following.launch.py stop_signs:=true` starts this node, the FSM and the controller together.
+
+```bash
+ros2 launch gem_pedestrian_sign_detection pedestrian_sign_detection.launch.py use_sim_time:=true
+```
+
 For bag replay, every node must use sim time and the bag must publish the clock (do not use `-l` while testing tracking, because looping resets track state):
 
 ```bash
@@ -159,6 +165,7 @@ rqt_image_view          # /perception/debug_image
 | `corridor_half_width_m` | 1.5 | Placeholder `in_path` threshold |
 | `max_age_s` | 0.0 (off) | Skip frames older than this. Sim time only |
 | `publish_debug` | true | Publish `/perception/debug_image`. Set false on the car |
+| `detect_people` | true (config: false) | false = track and report stop signs only |
 
 The node's thresholds are deliberately looser than the FSM's. The FSM applies its own confidence threshold and confirmation logic.
 
