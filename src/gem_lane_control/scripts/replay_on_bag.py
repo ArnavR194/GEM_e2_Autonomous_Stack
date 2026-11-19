@@ -26,7 +26,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "gem_lane_detection"))
 from gem_lane_control.pure_pursuit_core import (  # noqa: E402
-    PathWatchdog, curvature_speed_limit, dead_reckon, pure_pursuit_steer)
+    PathMemory, curvature_speed_limit, pure_pursuit_steer)
 from gem_lane_detection.classical import detect_lane_pixels  # noqa: E402
 from gem_lane_detection.lane_estimator import LaneEstimator  # noqa: E402
 
@@ -52,6 +52,8 @@ def main():
     ap.add_argument("--in-channels", type=int, default=1)
     ap.add_argument("--look-ahead", type=float, default=5.0)
     ap.add_argument("--desired-speed", type=float, default=1.5)
+    ap.add_argument("--coast-distance", type=float, default=4.0,
+                    help="m of driving on the remembered path after the lane is lost (0 = stop at once)")
     args = ap.parse_args()
 
     det_dir = os.path.join(HERE, "..", "..", "gem_lane_detection")
@@ -67,9 +69,10 @@ def main():
     else:
         segment = detect_lane_pixels
 
-    watchdog = PathWatchdog(0.3, 0.5)
-    speed = 0.0
-    path, path_t = None, None
+    # same lane-loss handling as the node: follow the remembered path, moved with the car's
+    # recorded speed and our own steering command, for up to --coast-distance metres
+    memory = PathMemory(1.75, 0.3, args.coast_distance)
+    speed, front, last_t = 0.0, 0.0, None
     rows = []
     for topic, t, m in messages(args.bag):
         if topic == SPEED_TOPIC:
@@ -78,19 +81,21 @@ def main():
         ch = 4 if m.encoding in ("bgra8", "rgba8") else 3
         img = np.frombuffer(bytes(m.data), np.uint8).reshape(m.height, m.width, ch)[:, :, :3].copy()
         out = est.update(segment(img))
-        if out["waypoints"] is not None:
-            path, path_t = out["waypoints"], t
         # the node runs at 20 Hz on its own timer; evaluating once per frame (~29 Hz) is close enough
-        age = None if path_t is None else t - path_t
-        state = watchdog.state(age)
+        if last_t is not None:
+            memory.advance(speed, np.radians(front), t - last_t)
+        last_t = t
+        if out["waypoints"] is not None:
+            memory.set_path(out["waypoints"], t)
+        state, p, _ = memory.current(t)
         steer, target_speed = np.nan, 0.0
         if state != "stop":
-            p = path if state == "track" else dead_reckon(path, speed * age)
             cmd = pure_pursuit_steer(p, speed, args.look_ahead, 1.75, 0.87)
             if cmd is not None:
                 steer = cmd["steering_wheel_deg"]
+                front = cmd["front_wheel_deg"]
                 target_speed = curvature_speed_limit(cmd["curvature"], 1.0, args.desired_speed)
-                if state == "hold":
+                if state == "coast":
                     target_speed = min(target_speed, 0.8)
             else:
                 state = "stop"
@@ -106,7 +111,7 @@ def main():
     valid = ~np.isnan(steer)
     jumps = np.abs(np.diff(steer))[valid[1:] & valid[:-1]]
     print(f"{len(rows)} frames: " + ", ".join(f"{s} {100 * states.count(s) / len(rows):.0f}%"
-                                              for s in ("track", "hold", "stop")))
+                                              for s in ("track", "coast", "stop")))
     print(f"steering wheel deg: median |cmd| {np.nanmedian(np.abs(steer)):.0f}, "
           f"frame-to-frame change median {np.median(jumps):.1f}, 95th pct {np.percentile(jumps, 95):.1f}, "
           f"max {jumps.max():.0f}")

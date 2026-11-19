@@ -29,4 +29,7 @@ stop_logic:
     ped_exit_confirm_s: 0.3
     corridor_clear_s: 0.7
     input_timeout_s: 0.5
+    # lane gaps are bridged by gem_lane_control (coast_distance 4 m at hold_speed 0.8 m/s = 5 s),
+    # which stops the car itself after that; only a dead lane detector should fault here
+    lane_timeout_s: 6.0
     future_tolerance_s: 0.05

@@ -70,19 +70,23 @@ def front2steer(f_angle):
     return round(steer_angle if f_angle >= 0 else -steer_angle, 2)
 
 
+_STEER_A, _STEER_B = -0.1084, 21.775  # front2steer: steer = A f^2 + B f  (deg, |f| <= 35)
+
+
+def steer2front(steer_deg):
+    """Inverse of front2steer: steering wheel angle (deg) -> front wheel angle (deg)."""
+    s = abs(steer_deg)
+    s_max = _STEER_A * 35.0 ** 2 + _STEER_B * 35.0
+    if s >= s_max:
+        f = 35.0
+    else:
+        f = (_STEER_B - math.sqrt(_STEER_B ** 2 + 4 * _STEER_A * s)) / (-2 * _STEER_A)
+    return f if steer_deg >= 0 else -f
+
+
 def lookahead_distance(speed, look_ahead, speed_gain=2.0, speed_offset=2.5):
     """Lookahead grows with speed above speed_offset, as in gem_gnss_control."""
     return look_ahead + max(0.0, speed - speed_offset) * speed_gain
-
-
-def dead_reckon(path_xy, distance):
-    """
-    Approximate a path received `distance` metres ago in the current vehicle frame, assuming the
-    car drove straight. Used only for the short hold window after the lane is lost.
-    """
-    out = np.array(path_xy, dtype=float)
-    out[:, 0] -= distance
-    return out
 
 
 def find_target(path_xy, ld):
@@ -153,22 +157,56 @@ def curvature_speed_limit(curvature, max_lat_accel, v_max):
     return min(v_max, math.sqrt(max_lat_accel / abs(curvature)))
 
 
-class PathWatchdog:
+class PathMemory:
     """
-    Decides what to do with the latest lane path given its age (CONTEXT: hold the last path
-    ~0.5 s and slow, then stop).
+    The last lane path, carried along with the car while no new one arrives.
 
-      age <= fresh_timeout                  -> "track"  (normal)
-      fresh_timeout < age <= hold_timeout   -> "hold"   (dead-reckoned last path, reduced speed)
-      age > hold_timeout or no path yet     -> "stop"
+    Every control tick advance() integrates the car's own motion (reported speed and front wheel
+    angle, kinematic bicycle model) since the path was received, and current() returns the path
+    re-expressed in today's base_link. So when the lane is lost on a curve, the remembered path
+    keeps curving with the car instead of sliding straight back.
+
+      path age <= fresh_timeout                -> "track"  (normal)
+      older, driven <= coast_distance since    -> "coast"  (remembered path, reduced speed)
+      otherwise / no path yet                  -> "stop"
+
+    The budget is distance driven, not time: a car that is stopped (or creeping) while the lane is
+    missing does not run it down, and a car that keeps rolling cannot drive far blind.
+    track_run_1: every lane-loss gap was bridged within 1.6-3.5 m of driving.
     """
-    def __init__(self, fresh_timeout=0.3, hold_timeout=0.5):
+    def __init__(self, wheelbase, fresh_timeout=0.3, coast_distance=4.0):
+        self.wheelbase = wheelbase
         self.fresh_timeout = fresh_timeout
-        self.hold_timeout = hold_timeout
+        self.coast_distance = coast_distance
+        self.path = None
+        self.stamp = None
+        self.pose = np.zeros(3)  # (x, y, yaw) of the car now, in the frame the path was given in
+        self.driven = 0.0
 
-    def state(self, age):
-        if age is None or age > self.hold_timeout:
-            return "stop"
-        if age > self.fresh_timeout:
-            return "hold"
-        return "track"
+    def set_path(self, path_xy, stamp):
+        self.path = np.array(path_xy, dtype=float)
+        self.stamp = stamp
+        self.pose[:] = 0.0
+        self.driven = 0.0
+
+    def advance(self, speed, front_wheel_rad, dt):
+        if self.path is None or dt <= 0.0:
+            return
+        ds = speed * dt
+        dyaw = ds * math.tan(front_wheel_rad) / self.wheelbase
+        mid = self.pose[2] + 0.5 * dyaw
+        self.pose += (ds * math.cos(mid), ds * math.sin(mid), dyaw)
+        self.driven += abs(ds)
+
+    def current(self, now):
+        """(state, path in the current base_link or None, path age in s or None)."""
+        if self.path is None:
+            return "stop", None, None
+        age = max(0.0, now - self.stamp)
+        if age > self.fresh_timeout and self.driven > self.coast_distance:
+            return "stop", None, age
+        x, y, yaw = self.pose
+        c, s = math.cos(yaw), math.sin(yaw)
+        d = self.path - (x, y)
+        path = np.stack((c * d[:, 0] + s * d[:, 1], -s * d[:, 0] + c * d[:, 1]), axis=1)
+        return ("track" if age <= self.fresh_timeout else "coast"), path, age

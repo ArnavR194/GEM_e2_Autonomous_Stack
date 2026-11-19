@@ -11,11 +11,17 @@ lane_pure_pursuit:
     desired_speed: 1.5
     max_speed: 3.0
     max_lat_accel: 1.0
-    hold_speed: 0.8
+    hold_speed: 0.8       # m/s while coasting on the remembered path
     max_accel: 0.5
-    # lane-loss watchdog (CONTEXT: hold last path ~0.5 s and slow, then stop)
+    # lane loss: a path older than path_fresh_timeout counts as lost. The car keeps following the
+    # last path, moved with its own motion (speed + steering), at hold_speed for up to
+    # coast_distance metres of driving, then brakes. track_run_1 gaps were all < 3.5 m.
     path_fresh_timeout: 0.3
-    path_hold_timeout: 0.5
+    coast_distance: 4.0
+    # at a standstill (< standstill_speed m/s) steering changes smaller than this many
+    # steering-wheel degrees are not sent, so the wheels do not hunt before the car moves
+    standstill_speed: 0.2
+    standstill_steer_deadband: 5.0
     # '' until the stop-sign / pedestrian logic publishes a Float32 speed limit
     speed_limit_topic: ''
     speed_limit_timeout: 0.5

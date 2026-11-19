@@ -6,8 +6,13 @@ Adapted from gem_gnss_control/pure_pursuit.py. Kept as-is: joystick enable (LB+R
 PACMod override disengage, disable on shutdown, speed PID + Butterworth filter, e2 kick-start,
 brake ramp, gear-shift-needs-brake rule. Changed:
   * steering follows the camera path in base_link (shifted to the rear axle), no GPS / map frame
-  * path watchdog: track while /lane/path is fresh, hold the last (dead-reckoned) path at reduced
-    speed for a short window, then brake to a stop and wait for the lane to come back
+  * lane loss: keep following the last path, carried along with the car's own motion (speed +
+    steering, bicycle model), at reduced speed for up to coast_distance metres of driving; only
+    then brake to a stop. A fixed 0.5 s window left the car stopped on curves, where a stationary
+    car never sees the lane again
+  * at a standstill, small steering changes are held (deadband) so the wheels do not hunt
+  * the joystick brake is ignored while it reads exactly 0.5 before the trigger was ever moved
+    (Linux reports an untouched trigger as 0.0, which joystick_command maps to 50% brake)
   * when stopped, hold the brake in FORWARD instead of shifting to NEUTRAL (re-shifting needs
     brake > 50%, so neutral would block an automatic resume)
   * target speed = min(desired_speed, curvature limit, optional external limit from stop logic)
@@ -27,8 +32,8 @@ from geometry_msgs.msg import PointStamped
 from pacmod2_msgs.msg import (PositionWithSpeed, VehicleSpeedRpt, GlobalCmd, SystemCmdFloat,
                               SystemCmdInt, GlobalRpt, SystemRptFloat, SystemRptInt)
 
-from .pure_pursuit_core import (PID, OnlineFilter, PathWatchdog, pure_pursuit_steer,
-                                curvature_speed_limit, dead_reckon)
+from .pure_pursuit_core import (PID, OnlineFilter, PathMemory, pure_pursuit_steer,
+                                curvature_speed_limit, steer2front)
 
 FORWARD, NEUTRAL = 3, 2
 
@@ -48,11 +53,16 @@ class LanePurePursuit(Node):
         self.declare_parameter('desired_speed', 1.5)
         self.declare_parameter('max_speed', 3.0)        # hard cap, whatever desired_speed says
         self.declare_parameter('max_lat_accel', 1.0)    # m/s^2, slows the loops
-        self.declare_parameter('hold_speed', 0.8)       # m/s while the lane is briefly lost
+        self.declare_parameter('hold_speed', 0.8)       # m/s while coasting on the remembered path
         self.declare_parameter('max_accel', 0.5)
-        # watchdog
+        # lane loss: a path older than this is "lost"; keep following the remembered path (moved
+        # with the car's own motion) for up to coast_distance metres of driving, then stop
         self.declare_parameter('path_fresh_timeout', 0.3)
-        self.declare_parameter('path_hold_timeout', 0.5)
+        self.declare_parameter('coast_distance', 4.0)
+        # standstill steering: below this speed, steering changes smaller than the deadband
+        # (steering-wheel degrees) are not sent, so the wheels do not hunt while parked
+        self.declare_parameter('standstill_speed', 0.2)
+        self.declare_parameter('standstill_steer_deadband', 5.0)
         # optional speed limit from the stop-sign / pedestrian logic ('' = not used)
         self.declare_parameter('speed_limit_topic', '')
         self.declare_parameter('speed_limit_timeout', 0.5)
@@ -85,7 +95,9 @@ class LanePurePursuit(Node):
         self.max_lat_accel = p('max_lat_accel')
         self.hold_speed = p('hold_speed')
         self.max_accel = min(2.0, p('max_accel'))
-        self.watchdog = PathWatchdog(p('path_fresh_timeout'), p('path_hold_timeout'))
+        self.memory = PathMemory(self.wheelbase, p('path_fresh_timeout'), p('coast_distance'))
+        self.standstill_speed = p('standstill_speed')
+        self.standstill_deadband = p('standstill_steer_deadband')
         self.speed_limit_timeout = p('speed_limit_timeout')
         self.max_stop_brake = p('max_stop_brake')
         self.ramp_duration = p('stop_ramp_duration')
@@ -108,6 +120,7 @@ class LanePurePursuit(Node):
         self.create_subscription(Bool, '/pacmod/enabled', self.enable_callback, 10)
         self.create_subscription(VehicleSpeedRpt, '/pacmod/vehicle_speed_rpt', self.speed_callback, 10)
         self.create_subscription(SystemRptFloat, '/pacmod/brake_rpt', self.brake_rpt_callback, 10)
+        self.create_subscription(SystemRptFloat, '/pacmod/steering_rpt', self.steer_rpt_callback, 10)
         self.create_subscription(SystemRptInt, '/pacmod/shift_rpt', self.shift_rpt_callback, 10)
         self.create_subscription(Float32, '/joystick/brake_value', self.brake_callback, 10)
         self.create_subscription(GlobalRpt, '/pacmod/global_rpt', self.global_rpt_callback, 10)
@@ -138,9 +151,11 @@ class LanePurePursuit(Node):
         self.steer_cmd = PositionWithSpeed(angular_position=0.0, angular_velocity_limit=4.0)
 
         # State
-        self.path = None
-        self.path_stamp = None
         self.speed = 0.0
+        self.steer_rpt_deg = None      # measured steering wheel angle, for the coasting model
+        self.steer_rpt_time = None
+        self.last_tick = None
+        self.brake_touched = False
         self.pacmod_enable = False
         self.pacmod_override_active = False
         self.brake_value = 0.0
@@ -188,8 +203,8 @@ class LanePurePursuit(Node):
     def path_callback(self, msg):
         if not msg.poses:
             return
-        self.path = np.array([(ps.pose.position.x, ps.pose.position.y) for ps in msg.poses])
-        self.path_stamp = Time.from_msg(msg.header.stamp)
+        path = np.array([(ps.pose.position.x, ps.pose.position.y) for ps in msg.poses])
+        self.memory.set_path(path, Time.from_msg(msg.header.stamp).nanoseconds * 1e-9)
 
     def speed_callback(self, msg):
         self.speed = self.speed_filter.get_data(msg.vehicle_speed)
@@ -214,7 +229,22 @@ class LanePurePursuit(Node):
             self.global_pub.publish(self.global_cmd)
 
     def brake_callback(self, msg):
+        # An Xbox trigger reads 0.0 on Linux until it is first pulled, and joystick_command maps
+        # 0.0 to a brake of exactly 0.5: the car would drive against half brake until the trigger
+        # is touched. Ignore that value until the trigger has moved once.
+        if not self.brake_touched:
+            if abs(msg.data - 0.5) < 1e-6:
+                self.get_logger().warn(
+                    'Joystick brake reads 0.5 (trigger never moved): ignoring it until you pull '
+                    'and release the brake trigger once', throttle_duration_sec=5.0)
+                self.brake_value = 0.0
+                return
+            self.brake_touched = True
         self.brake_value = msg.data
+
+    def steer_rpt_callback(self, msg):
+        self.steer_rpt_deg = math.degrees(msg.output)
+        self.steer_rpt_time = self.now_sec()
 
     def brake_rpt_callback(self, msg):
         self.current_brake = msg.output
@@ -226,11 +256,11 @@ class LanePurePursuit(Node):
     def now_sec(self):
         return self.get_clock().now().nanoseconds * 1e-9
 
-    def path_age(self):
-        if self.path_stamp is None:
-            return None
-        # clamp: a stamp slightly in the future (clock skew) counts as fresh
-        return max(0.0, (self.get_clock().now() - self.path_stamp).nanoseconds * 1e-9)
+    def front_wheel_rad(self):
+        """Current front wheel angle: measured if PACMod reports it, else what we command."""
+        fresh = self.steer_rpt_time is not None and self.now_sec() - self.steer_rpt_time < 0.5
+        steer = self.steer_rpt_deg if fresh else math.degrees(self.steer_cmd.angular_position)
+        return math.radians(steer2front(steer))
 
     def external_speed_limit(self):
         """None = no limit configured; 0.0 if the stop logic went quiet (fail safe)."""
@@ -259,19 +289,17 @@ class LanePurePursuit(Node):
         Steering and target speed for this tick, without commanding anything.
         Returns (state, steer_deg or None, target, target_speed).
         """
-        age = self.path_age()
-        state = self.watchdog.state(age)
+        state, path, _ = self.memory.current(self.now_sec())
         limit = self.external_speed_limit()
         if state == "stop":
             return "stop_lane_lost", None, None, 0.0
 
-        path = self.path if state == "track" else dead_reckon(self.path, self.speed * age)
         cmd = pure_pursuit_steer(path, self.speed, self.look_ahead, self.wheelbase, self.rear_axle_offset)
         if cmd is None:
             return "stop_no_path_ahead", None, None, 0.0
 
         target_speed = curvature_speed_limit(cmd["curvature"], self.max_lat_accel, self.desired_speed)
-        if state == "hold":
+        if state == "coast":
             target_speed = min(target_speed, self.hold_speed)
         if limit is not None:
             target_speed = min(target_speed, limit)
@@ -281,9 +309,18 @@ class LanePurePursuit(Node):
 
     # ---- main loop --------------------------------------------------------------------------
     def control_loop(self):
+        now = self.now_sec()
+        if self.last_tick is not None:
+            # carry the remembered path along with the car (no-op while a fresh path arrives)
+            self.memory.advance(self.speed, self.front_wheel_rad(), now - self.last_tick)
+        self.last_tick = now
+
         state, steer_deg, target, target_speed = self.compute()
         if steer_deg is not None:
-            self.steer_cmd.angular_position = math.radians(steer_deg)
+            current = math.degrees(self.steer_cmd.angular_position)
+            parked = abs(self.speed) < self.standstill_speed
+            if not parked or abs(steer_deg - current) > self.standstill_deadband:
+                self.steer_cmd.angular_position = math.radians(steer_deg)
         self.publish_debug(state, math.degrees(self.steer_cmd.angular_position), target, target_speed)
         if state != self.last_state:
             self.get_logger().info(f"lane control: {state}")

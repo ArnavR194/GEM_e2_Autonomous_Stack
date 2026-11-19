@@ -6,8 +6,8 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from gem_lane_control.pure_pursuit_core import (  # noqa: E402
-    PathWatchdog, curvature_speed_limit, dead_reckon, find_target, front2steer,
-    lookahead_distance, pure_pursuit_steer,
+    PathMemory, curvature_speed_limit, find_target, front2steer,
+    lookahead_distance, pure_pursuit_steer, steer2front,
 )
 
 WB, OFF = 1.75, 0.87
@@ -78,17 +78,46 @@ def test_curvature_speed_limit():
     assert math.isclose(curvature_speed_limit(1 / 6, 1.0, 5.0), math.sqrt(6.0))
 
 
-def test_dead_reckon_shifts_path_back():
-    out = dead_reckon(straight(), 0.4)
-    assert math.isclose(out[0, 0], 2.6)
+def test_steer2front_inverts_front2steer():
+    for f in (-35.0, -12.3, -1.0, 0.0, 0.5, 7.0, 20.0, 35.0):
+        assert math.isclose(steer2front(front2steer(f)), f, abs_tol=0.02)
+    assert steer2front(5000.0) == 35.0
 
 
-def test_watchdog_states():
-    w = PathWatchdog(0.3, 0.5)
-    assert w.state(None) == "stop"
-    assert w.state(0.1) == "track"
-    assert w.state(0.4) == "hold"
-    assert w.state(0.6) == "stop"
+def test_memory_states_by_age_and_distance_driven():
+    m = PathMemory(WB, fresh_timeout=0.3, coast_distance=4.0)
+    assert m.current(0.0)[0] == "stop"            # no path yet
+    m.set_path(straight(), 10.0)
+    assert m.current(10.1)[0] == "track"
+    assert m.current(10.5)[0] == "coast"          # lane lost: follow the remembered path
+    assert m.current(60.0)[0] == "coast"          # parked: time alone never uses up the budget
+    for _ in range(30):
+        m.advance(1.0, 0.0, 0.1)                  # 3 m driven
+    assert m.current(60.0)[0] == "coast"
+    for _ in range(11):
+        m.advance(1.0, 0.0, 0.1)                  # 4.1 m: budget used up
+    assert m.current(60.0)[0] == "stop"
+    m.set_path(straight(), 61.0)                  # lane found again
+    assert m.current(61.1)[0] == "track"
+
+
+def test_memory_moves_path_with_the_car_on_a_curve():
+    # car drives a left arc of radius R; a path on that arc must stay on it in the new frame
+    R = 5.0
+    a = np.linspace(0.0, 1.5, 60)
+    arc = np.stack((R * np.sin(a), R - R * np.cos(a)), axis=1)  # through the car, curving left
+    m = PathMemory(WB, coast_distance=10.0)
+    m.set_path(arc, 0.0)
+    front = math.atan(WB / R)
+    for _ in range(20):
+        m.advance(1.0, front, 0.1)                # 2 m along the arc
+    _, p, _ = m.current(5.0)
+    # the remembered arc, seen from the new pose, still passes through the car heading +x
+    d = np.hypot(p[:, 0], p[:, 1])
+    k = int(np.argmin(d))
+    assert d[k] < 0.05
+    t = p[k + 1] - p[k - 1]
+    assert abs(math.atan2(t[1], t[0])) < 0.05
 
 
 def test_path_entirely_behind_returns_none():

@@ -41,8 +41,9 @@ signs only) and `gem_stop_logic`, and sets the controller's `speed_limit_topic` 
 - approaching a confirmed sign (3 of 5 frames, within 15 m) it slows on a distance cap and stops
   `stop_standoff_m` (3 m) short of the sign, holds 3 s, then ramps back up
 - cruise speed becomes the stop logic's `cruise_speed_mps` (1.0 m/s) if that is below `desired_speed`
-- the car **will not move while the stop logic is in `FAILSAFE`**: detector frames, `/lane/path`
-  and the speed report must all be newer than 0.5 s. Detector stalls (slow YOLO) brake the car,
+- the car **will not move while the stop logic is in `FAILSAFE`**: detector frames and the speed
+  report must be newer than 0.5 s, and `/lane/path` newer than `lane_timeout_s` (6 s, so lane gaps
+  are left to the controller's coasting below). Detector stalls (slow YOLO) brake the car,
   then it ramps back up. Watch `ros2 topic echo /behavior/status` and `/lane_control/state`
   (`stop_speed_limit` = stopped by the stop logic).
 
@@ -51,10 +52,18 @@ tests.
 
 ## What it does each tick (20 Hz)
 
-1. **Watchdog** on the age of `/lane/path`:
-   - ≤ 0.3 s: **track**
-   - 0.3–0.5 s: **hold**. Use the last path, shifted back by the distance driven, and slow to 0.8 m/s.
-   - \> 0.5 s, or no path yet: **stop**
+1. **Lane memory** (`PathMemory`): the last `/lane/path` is kept and, every tick, moved through the
+   car's own motion since it arrived (reported speed and front-wheel angle from
+   `/pacmod/steering_rpt`, or the steering command if there is no report; kinematic bicycle model).
+   - path ≤ 0.3 s old: **track**
+   - older: **coast**. Follow the remembered path at `hold_speed` (0.8 m/s) for up to
+     `coast_distance` (4 m) of driving. The budget is distance, not time, so a car that is stopped
+     or creeping while the lane is missing does not use it up, and on a curve the path keeps
+     curving with the car.
+   - budget used up, or no path yet: **stop**
+   The old rule (hold 0.5 s, assume straight-line motion, then stop) left the car parked on
+   curves: a stopped car keeps seeing the same view, so the lane never came back. On
+   `track_run_1` every lane gap was bridged within 1.6-3.5 m of driving.
 2. **Steering:** shift the waypoints to the rear axle (+0.87 m). Lookahead is
    `ld = 5 m + 2·max(0, v − 2.5)`. The target point is interpolated where the path crosses the
    lookahead circle. Then `κ = 2 sin α / ld`, `δ = atan(L κ)`, mapped to a steering-wheel angle with
@@ -63,7 +72,12 @@ tests.
 3. **Target speed:** `min(desired_speed, √(a_lat_max / |κ|), hold speed, external limit)`. It
    slows for the loops and brakes gently if the car is more than 0.3 m/s over.
 4. **Speed PID, Butterworth filter and e2 kick-start:** unchanged from `gem_gnss_control`.
-5. **Stopping:** ramp the brake to 0.7 over 1.5 s, keep the last steering command, and once
+5. **Standstill steering:** below 0.2 m/s, steering changes smaller than 5 steering-wheel degrees
+   are not sent, so the wheels don't hunt on lane-path noise before the car moves.
+6. **Joystick brake:** an untouched Xbox trigger reads 0.0 on Linux, which `joystick_command`
+   turns into exactly 0.5 brake. That value is ignored until the trigger has moved once;
+   otherwise the car tries to drive against half brake on startup.
+7. **Stopping:** ramp the brake to 0.7 over 1.5 s, keep the last steering command, and once
    stopped **hold 0.6 brake in FORWARD**. The GNSS controller shifts to neutral here, but
    re-shifting needs more than 50% brake, which would block an automatic resume. When the lane
    comes back, it resumes on its own.
@@ -87,13 +101,17 @@ The unit tests check:
 - lookahead interpolation and end cases
 - `front2steer` matches the GNSS controller
 - the curvature speed limit
-- the watchdog states
+- lane memory: states by age and distance driven, and a remembered path staying on a curve
+- `steer2front` inverts `front2steer`
 
 `replay_on_bag.py` runs detection and the controller maths over a bag, using the recorded speed,
 and reports what would have been commanded. It's open loop: a person was driving in the bag, so it
 checks signs, jitter and lane-loss handling, not tracking.
 
 Replay on `track_run_1`, 2471 frames, open loop:
+
+Measured with the old 0.5 s hold (now **coast**; with coasting, `main`'s detector gives 98% track,
+2% coast, 0% stop on this bag):
 
 | detector | track | hold | stop | median \|steer\| | frame-to-frame change (median / 95th pct) |
 |---|---|---|---|---|---|
@@ -112,5 +130,7 @@ smoother, but it stops more often.
 - **Steering jumps on re-acquire:** when the lane comes back after being lost, the commanded
   steering can jump by hundreds of degrees at the wheel. PACMod's `angular_velocity_limit`
   (4 rad/s) spreads that over about 2 s, and by then the car is normally stopped.
-- **Hold dead-reckoning:** it assumes the car drives straight for up to 0.5 s, which is
-  approximate in the loops.
+- **Coasting is open-loop:** for up to 4 m the car follows remembered geometry, with no camera
+  confirmation. Odometry from the speed report and steering is accurate to tens of centimetres over
+  that distance, but the remembered path itself may already be wrong. Lower `coast_distance` if
+  the lane detection is unreliable.
