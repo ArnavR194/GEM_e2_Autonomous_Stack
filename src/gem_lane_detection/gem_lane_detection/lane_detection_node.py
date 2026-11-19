@@ -32,6 +32,7 @@ from ament_index_python.packages import get_package_share_directory
 from .classical import detect_lane_pixels
 from .lane_estimator import LaneEstimator
 from .line_fit import final_viz, bev_viz
+from .arc_tracker import arc_points
 
 
 class LaneDetectionNode(Node):
@@ -138,6 +139,20 @@ class LaneDetectionNode(Node):
             for x, y in out["waypoints"]:
                 col = int(est.bev_w / 2 - y / est.Sx)
                 cv2.circle(bev, (col, int(est.m_to_row(x))), 4, (0, 255, 0), -1)
+
+        arc = out.get("arc")
+        if arc is not None:
+            s = np.arange(0.0, arc["s_end"], 0.1)
+            c = arc_points(arc["params"], est.near, s)
+            th = arc["params"][1] + arc["params"][2] * s
+            n = np.stack((-np.sin(th), np.cos(th)), axis=1)          # left normal
+            for sign, color in ((1, (255, 120, 120)), (-1, (120, 120, 255))):
+                q = c + sign * 0.5 * out["lane_width"] * n
+                cols = (est.bev_w / 2 - q[:, 1] / est.Sx).astype(int)
+                rows = est.m_to_row(q[:, 0]).astype(int)
+                for r_, c_ in zip(rows, cols):
+                    cv2.circle(bev, (int(c_), int(r_)), 1, color, -1)
+
         bev = cv2.resize(bev, (int(bev.shape[1] * image.shape[0] / bev.shape[0]), image.shape[0]))
         panel = np.hstack((cam, bev))
         cv2.putText(panel, f"{out['mode']}  w={out['lane_width']:.2f} m", (10, 25),

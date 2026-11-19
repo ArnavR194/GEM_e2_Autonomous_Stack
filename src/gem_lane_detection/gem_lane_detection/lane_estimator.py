@@ -14,6 +14,9 @@ import numpy as np
 
 from .line_fit import Line, lane_fit, perspective_transform
 
+from .line_fit import Line, lane_fit, perspective_transform
+from .arc_tracker import ArcLaneTracker, arc_points      # add this line
+
 
 class LaneEstimator:
     def __init__(self, bev_cfg, lane_width=3.5, lane_width_alpha=0.05, lane_width_tol=0.25,
@@ -43,6 +46,14 @@ class LaneEstimator:
 
         self.left = Line(smoothing)
         self.right = Line(smoothing)
+
+        self.left = Line(smoothing)
+        self.right = Line(smoothing)
+
+        self.arc = ArcLaneTracker(x0=self.near, s_max=self.bev_h * self.Sy)   # add this line
+
+        self.M = None
+        self.Minv = None
 
         self.M = None
         self.Minv = None
@@ -180,6 +191,22 @@ class LaneEstimator:
             out["mode"] = "left" if sm_l is not None else "right"
             fit = sm_l if sm_l is not None else sm_r
             out["waypoints"] = self._sample_center(*self._offset_line(fit, sm_l is not None, x_cap), x_cap)
+        out["source"] = "legacy"
+        rows, cols = np.nonzero(binary_warped)
+        P = np.stack(self.px_to_m(cols, rows), axis=1)
+        legacy_mode, legacy_wp = out["mode"], out["waypoints"]
+        arc = self.arc.update(P, self.lane_width)
+        if arc is not None:
+            s = np.arange(0.0, arc["s_end"], 0.1)
+            xy = arc_points(arc["params"], self.near, s)
+            wp = self._sample_center(xy[:, 0], xy[:, 1], x_cap=xy[-1, 0])
+            if wp is not None:
+                out.update(waypoints=wp, mode=arc["mode"], source="arc", arc=arc, legacy_waypoints=legacy_wp)
+                w = arc["width_meas"]
+                if w is not None and abs(w - self.lane_width_prior) <= self.lane_width_tol * self.lane_width_prior:
+                    self.lane_width += self.lane_width_alpha * (w - self.lane_width)
+        elif legacy_mode == "both" and legacy_wp is not None and self.arc.params is None:
+            self.arc.init_from_points(legacy_wp)       # lock on only from a two-line frame
         return out
 
     # ---- helpers --------------------------------------------------------------------------
