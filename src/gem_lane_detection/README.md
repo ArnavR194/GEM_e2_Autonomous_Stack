@@ -7,11 +7,42 @@ It covers objectives O1 (detect the drivable region) and O2 (generate waypoints 
 /zed/zed_node/rgb/image_rect_color
   -> lane mask         classical white-paint detector, or SimpleENet (MP1)
   -> BEV warp          config/bev_config.json (real ZED K + camera pose)
-  -> lane_fit          sliding windows, x = Ay^2 + By + C in BEV pixels; either line may be missing
-  -> Line smoothing    moving average over 5 frames
-  -> centreline        mean of both lines, or one line offset by half the lane width along its normal
+  -> line tracking     each line a circular arc (or straight) in metres, fitted to the paint in a
+                       band around last frame's arc; a missing line is re-acquired from the paint
+                       segment whose arc lies ~half a lane width from the car (any direction)
+  -> smoothing         moving average over 5 frames
+  -> centreline        each line moved half a lane width toward the car (an exact concentric arc)
   -> /lane/path        nav_msgs/Path in base_link, a waypoint every 0.5 m from 3 to 10 m ahead
 ```
+
+### Why arcs (sharp corners)
+
+The loops on the track have a lane-centre radius of only ~5 m (outer line ~7 m, inner ~3.5 m). In
+the BEV the outer line crosses in front of the car and runs sideways, and the inner line is
+mostly out of view. The original MP1-style fit (a polynomial `col = f(row)` found with windows
+stepping up the image) cannot follow that: it lost the line or grabbed other paint, and one bad
+line offset by half a lane put the path off the track. Arcs fix both: a circle can run in any
+direction, and offsetting a circle by half a lane gives the exact centre arc, so one visible line
+is enough. Paint is only fitted up to `fit_range` (8 m): one arc cannot follow a straight that turns
+into a loop across the whole BEV, and the controller only looks ~4-8 m ahead.
+
+`track_run_1`, classical detector (straights: frames 0-650, 1250-1650; first loop: 650-1050):
+
+| | before | arcs |
+|---|---|---|
+| first loop: frames with a path | 94% | 99.8% |
+| first loop: centreline crosses lane paint (3-8 m) | 35% | 0% |
+| both loops: centreline crosses lane paint | 32% | 2.7% |
+| first loop: steering-wheel change per frame, 95th pct (`replay_on_bag.py`) | 211 deg | 2.7 deg |
+| straights: frames with a path / crossing paint | 100% / 0% | 100% / 0% |
+
+Large parts of the second loop and the loop exits are driven across the lot rather than along a
+lane (approaching the painted circle from outside, cutting across lines). The estimator now
+reports `lost` there instead of a path, so the controller stops; before, it produced a path that
+crossed paint about a third of the time.
+
+Tuning parameters (`config/lane_detection.yaml`): `fit_range`, `min_radius`, `search_band`,
+`extrapolate`.
 
 ## Run
 
@@ -63,9 +94,9 @@ Caveats:
 | | MP1 (sim) | here |
 |---|---|---|
 | BEV | sim K/R, BEV from 0 m, mirrored (col 0 = right) | ZED K, pose from `/tf_static`, 3–15 m × ±5 m, col 0 = **left** |
-| `lane_fit` | fails unless both lines are found; histogram split at the image centre | either line may be missing; search seeded from last frame; linear fit for short segments |
+| line fit | sliding windows + `x = f(y)` polynomial; fails unless both lines are found | circular arcs in metres (`arc_model.py`), tracked in a band around last frame's arc; either line may be missing; re-acquired in any direction |
 | side assignment | from the histogram half | matched to the previous frame's lines |
-| sanity checks | none | reject line pairs that cross or diverge; reject lane-width outliers (±25% of the prior) |
+| sanity checks | none | per line: on its own side 0.2–0.72 lane widths from the car, radius ≥ 2.5 m, ≤ 60° to the car; pairs: not crossed, width 0.65–1.35× and matching centrelines; lane-width outliers (±25% of the prior) ignored |
 | network | grayscale `InitialBlock(1, 16)` | `SimpleENet(in_channels=1 or 3)`, conv outputs `out_channels - in_channels` |
 | training | class weight 5, no augmentation | class weight 15 + Dice, flip/brightness/colour/blur augmentation (train split only) |
 | output | XTE / heading error printed | `nav_msgs/Path` waypoints + debug image |
@@ -131,9 +162,15 @@ and the lane width measures about 3.1–3.2 m.
 
 ## Known limitations / TODO
 
-- `x = f(y)` cannot represent a line that runs sideways in the BEV, as in the sharp loops or when
-  heading across the lane. For the loops, consider fitting in a rotated frame or tracking the
-  centreline directly.
+- **Single-line mode uses the lane-width estimate.** In the loops only the outer line is visible,
+  so the centre is placed `lane_width / 2` inside it. The estimate starts at the `lane_width` prior
+  (3.5 m) and only updates while both lines are visible (it settles at ~3.05-3.1 m on
+  `track_run_1`). Tape-measure the track and set the prior.
+- **Lines are tracked without vehicle motion.** Each frame searches 0.4 m around last frame's
+  arc. That is fine at walking speed and 30 Hz; at higher speed or a lower frame rate, widen
+  `search_band` or feed in odometry.
+- **Paint under the car is never a lane boundary.** A line closer than 0.2 lane widths (~0.7 m)
+  is rejected, so the car stops (lane lost) rather than following a line it is driving over.
 - **Neighbouring lane (fixed, keep an eye on it):** on a lot with parallel lanes, the tracker used
   to lock onto the next lane. At `track_run_1` frame 0, the cold start took the strongest line (a
   far edge line), and the controller would have steered about 420° left on a straight. Now the cold

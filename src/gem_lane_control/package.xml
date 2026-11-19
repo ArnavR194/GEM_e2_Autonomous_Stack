@@ -18,6 +18,9 @@
   <exec_depend>gem_lane_detection</exec_depend>
   <exec_depend>gem_gnss_control</exec_depend>
   <exec_depend>joy</exec_depend>
+  <!-- stop_signs:=true -->
+  <exec_depend>gem_stop_logic</exec_depend>
+  <exec_depend>gem_pedestrian_sign_detection</exec_depend>
 
   <test_depend>python3-pytest</test_depend>
 

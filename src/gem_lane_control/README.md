@@ -20,11 +20,31 @@ ros2 launch gem_lane_control lane_following.launch.py dry_run:=true use_sim_time
 ros2 bag play ros_bags/track_run_1 --clock          # another terminal
 # RViz: /lane/path, /lane_control/target_point (base_link); echo /lane_control/state
 
-# 2. on the car (drivers up first: sensor_init + dbw_joystick from basic_launch)
+# 2. on the car (drivers up first: sensor_init + dbw_only from basic_launch)
 ros2 launch gem_lane_control lane_following.launch.py                    # classical detector
 ros2 launch gem_lane_control lane_following.launch.py detector:=enet     # SimpleENet
-# LB+RB on the joystick to engage, LB to disengage; grabbing the wheel or pedals also disengages
+ros2 launch gem_lane_control lane_following.launch.py stop_signs:=true   # + stop at stop signs
+# LB+RB on the joystick to enable PACMod, then pull the brake trigger past 50% to shift to
+# FORWARD; release and it drives. LB to disengage; grabbing the wheel or pedals also disengages
 ```
+
+`dbw_joystick` starts `pacmod2_game_control` (manual joystick driving), which publishes its own
+PACMod commands; don't run it alongside this controller. `ros2 topic info /pacmod/accel_cmd`
+should list only `lane_pure_pursuit` as a publisher.
+
+### Stop signs (`stop_signs:=true`)
+
+Also starts the YOLO detector (`gem_pedestrian_sign_detection`, `detect_people: false`, so stop
+signs only) and `gem_stop_logic`, and sets the controller's `speed_limit_topic` to
+`/behavior/target_speed`. The controller drives at min(lane speed, stop-logic speed), so:
+
+- approaching a confirmed sign (3 of 5 frames, within 15 m) it slows on a distance cap and stops
+  `stop_standoff_m` (3 m) short of the sign, holds 3 s, then ramps back up
+- cruise speed becomes the stop logic's `cruise_speed_mps` (1.0 m/s) if that is below `desired_speed`
+- the car **will not move while the stop logic is in `FAILSAFE`**: detector frames, `/lane/path`
+  and the speed report must all be newer than 0.5 s. Detector stalls (slow YOLO) brake the car,
+  then it ramps back up. Watch `ros2 topic echo /behavior/status` and `/lane_control/state`
+  (`stop_speed_limit` = stopped by the stop logic).
 
 Parameters are in `config/e2_lane_pp.yaml`. `desired_speed` starts at **1.5 m/s** for first
 tests.

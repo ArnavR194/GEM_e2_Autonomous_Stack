@@ -1,0 +1,17 @@
+pedestrian_sign_node:
+  ros__parameters:
+    # '' = installed models/yolov8n.pt (COCO: 0 = person, 11 = stop sign)
+    model_path: ''
+    # stop signs only for now: people are not reported, so gem_stop_logic never yields.
+    # Set true once in_path / relevant are implemented for pedestrians.
+    detect_people: false
+    person_conf: 0.3
+    sign_conf: 0.5
+    # a stop sign (~0.75 m) is only ~13 px wide at 15 m on the 640x360 ZED image; smaller
+    # inference sizes are faster but lose far signs
+    imgsz: 640
+    target_frame: base_link
+    corridor_half_width_m: 1.5
+    max_age_s: 0.0
+    # debug overlay on /perception/debug_image; costs a copy + encode per frame
+    publish_debug: true

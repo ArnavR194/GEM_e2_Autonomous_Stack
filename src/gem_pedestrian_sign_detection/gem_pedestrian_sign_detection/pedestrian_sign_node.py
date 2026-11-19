@@ -49,6 +49,8 @@ class PedestrianSignNode(Node):
         self.declare_parameter("model_path", "")
         self.declare_parameter("person_conf", 0.3)
         self.declare_parameter("sign_conf", 0.5)
+        # false = stop signs only: people are not tracked or reported, so the FSM never yields
+        self.declare_parameter("detect_people", True)
         self.declare_parameter("imgsz", 640)               # try 320-416 for CPU speed
         self.declare_parameter("target_frame", "base_link")
         self.declare_parameter("corridor_half_width_m", 1.5)  # placeholder for in_path
@@ -57,6 +59,8 @@ class PedestrianSignNode(Node):
 
         self.person_conf = self.get_parameter("person_conf").value
         self.sign_conf = self.get_parameter("sign_conf").value
+        self.kinds = dict(KINDS) if self.get_parameter("detect_people").value \
+            else {cid: k for cid, k in KINDS.items() if k != "person"}
         self.imgsz = self.get_parameter("imgsz").value
         self.target_frame = self.get_parameter("target_frame").value
         self.half_width = self.get_parameter("corridor_half_width_m").value
@@ -69,7 +73,7 @@ class PedestrianSignNode(Node):
             model_path = os.path.join(
                 get_package_share_directory(PACKAGE_NAME), "models", "yolov8n.pt")
         self.model = YOLO(model_path)
-        for cid, kind in KINDS.items():
+        for cid, kind in self.kinds.items():
             name = self.model.names.get(cid)
             self.get_logger().info(f"class {cid} = '{name}' (expected for {kind})")
 
@@ -145,7 +149,9 @@ class PedestrianSignNode(Node):
             depth = self.bridge.imgmsg_to_cv2(depth_msg, "passthrough")
             results = self.model.track(
                 frame, persist=True, tracker="botsort.yaml",
-                classes=list(KINDS), conf=min(self.person_conf, self.sign_conf),
+                classes=list(self.kinds),
+                conf=min(self.person_conf, self.sign_conf) if "person" in self.kinds.values()
+                else self.sign_conf,
                 imgsz=self.imgsz, verbose=False)
         except Exception as e:
             # Don't publish an empty "all clear" when inference failed
@@ -158,7 +164,7 @@ class PedestrianSignNode(Node):
             if res.boxes is None:
                 continue
             for box in res.boxes:
-                kind = KINDS.get(int(box.cls[0].item()))
+                kind = self.kinds.get(int(box.cls[0].item()))
                 conf = float(box.conf[0].item())
                 if kind is None:
                     continue

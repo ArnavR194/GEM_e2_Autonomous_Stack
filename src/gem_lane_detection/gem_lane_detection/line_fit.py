@@ -228,27 +228,33 @@ def lane_fit(binary_warped, nwindows=20, margin=30, minpix=10, min_fit_pix=50,
 
     return ret
 
+def _polyline(fit, height):
+    """BEV (col, row) points of a fit: a polynomial col = f(row), or an (N, 2) polyline as-is."""
+    fit = np.asarray(fit, dtype=float)
+    if fit.ndim == 2:
+        return fit
+    ploty = np.linspace(0, height - 1, height)
+    return np.stack((np.polyval(fit, ploty), ploty), axis=1)
+
+
 def final_viz(undist, fits, m_inv, bev_size, colors=None):
     """
     Lane line fits (BEV pixels) warped back and overlaid on the camera image.
-    fits: list of polynomial coefficient arrays (None entries are skipped)
+    fits: list of polynomials col = f(row) or (N, 2) (col, row) polylines; None entries are skipped
     bev_size: (height, width) of the BEV image the fits live in
     """
     bev_h, bev_w = bev_size
-    ploty = np.linspace(0, bev_h - 1, bev_h)
     colors = colors or [(255, 0, 0), (0, 255, 255), (0, 0, 255)]
 
     color_warp = np.zeros((bev_h, bev_w, 3), dtype='uint8')
-    valid = [f for f in fits if f is not None]
+    valid = [_polyline(f, bev_h) for f in fits if f is not None]
     if len(valid) >= 2:
         # fill between the outermost lines
-        pts_left = np.array([np.transpose(np.vstack([np.polyval(valid[0], ploty), ploty]))])
-        pts_right = np.array([np.flipud(np.transpose(np.vstack([np.polyval(valid[-1], ploty), ploty])))])
-        cv2.fillPoly(color_warp, np.int_([np.hstack((pts_left, pts_right))]), (0, 255, 0))
+        cv2.fillPoly(color_warp, [np.vstack((valid[0], valid[-1][::-1])).astype(np.int32)], (0, 255, 0))
     for fit, color in zip(fits, colors):
         if fit is None:
             continue
-        pts = np.stack((np.polyval(fit, ploty), ploty), axis=1).astype(np.int32)
+        pts = _polyline(fit, bev_h).astype(np.int32)
         cv2.polylines(color_warp, [pts], isClosed=False, color=color, thickness=6)
 
     newwarp = cv2.warpPerspective(color_warp, m_inv, (undist.shape[1], undist.shape[0]))
@@ -264,10 +270,9 @@ def bev_viz(binary_warped, ret, fits, colors=None):
         nzx, nzy = ret['nonzerox'], ret['nonzeroy']
         out[nzy[ret['left_lane_inds']], nzx[ret['left_lane_inds']]] = (255, 120, 120)
         out[nzy[ret['right_lane_inds']], nzx[ret['right_lane_inds']]] = (120, 120, 255)
-    ploty = np.linspace(0, out.shape[0] - 1, out.shape[0])
     for fit, color in zip(fits, colors):
         if fit is None:
             continue
-        pts = np.stack((np.polyval(fit, ploty), ploty), axis=1).astype(np.int32)
+        pts = _polyline(fit, out.shape[0]).astype(np.int32)
         cv2.polylines(out, [pts], isClosed=False, color=color, thickness=2)
     return out

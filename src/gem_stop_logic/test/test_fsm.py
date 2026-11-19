@@ -117,6 +117,33 @@ class BehaviorTests(unittest.TestCase):
         self.assertEqual(decision.active_sign_id, 's1')
         self.assertGreater(self.tick(sign(6.0)).target_speed_mps, 0)
 
+    def test_sign_leaving_view_near_stop_point_finishes_on_distance_travelled(self):
+        # last seen 2.0 m short of the stop point (5 m away, 3 m standoff), then out of view
+        self.confirm_sign(5.0)
+        decision = self.repeat(6, speed=1.0)
+        self.assertEqual(decision.state, State.STOPPING_SIGN)
+        self.assertGreater(decision.target_speed_mps, 0)  # keeps rolling toward the stop point
+        # 6 ticks x 0.1 s x 1 m/s = 0.6 m driven; 1.4 m left
+        cap = math.sqrt(2 * self.config.decel_mps2 * (2.0 - 0.6 - 0.25))
+        self.assertAlmostEqual(decision.target_speed_mps, min(cap, self.config.cruise_speed_mps))
+        self.repeat(14, speed=1.0)  # 2.0 m in total: at the stop point
+        self.assertEqual(self.tick(speed=1.0).target_speed_mps, 0)
+        self.assertEqual(self.repeat(4).state, State.STOPPED_SIGN)
+        self.assertEqual(self.repeat(7).state, State.RESUME)
+
+    def test_sign_lost_far_from_stop_point_does_not_use_distance_travelled(self):
+        self.confirm_sign(8.0)  # 5 m short of the stop point > sign_dead_reckon_m
+        self.repeat(30, speed=1.0)
+        decision = self.repeat(10)
+        self.assertEqual(decision.state, State.STOPPING_SIGN)
+        self.assertEqual(decision.target_speed_mps, 0)
+
+    def test_stationary_out_of_view_short_of_stop_point_does_not_complete_stop(self):
+        self.confirm_sign(5.0)
+        decision = self.repeat(20)  # never moves: 2 m left, so no full stop at the sign
+        self.assertEqual(decision.state, State.STOPPING_SIGN)
+        self.assertGreater(decision.target_speed_mps, 0)
+
     def test_pedestrian_stops_immediately(self):
         self.repeat(7)
         decision = self.tick(person())

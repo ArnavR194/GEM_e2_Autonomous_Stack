@@ -52,6 +52,11 @@ class LaneDetectionNode(Node):
         self.declare_parameter("waypoint_spacing", 0.5)
         self.declare_parameter("min_ahead", 3.0)
         self.declare_parameter("max_ahead", 10.0)
+        # arc lane model (see lane_estimator.py)
+        self.declare_parameter("fit_range", 8.0)       # only paint up to this far ahead is fitted
+        self.declare_parameter("min_radius", 2.5)      # tighter arcs are rejected
+        self.declare_parameter("search_band", 0.4)     # m around last frame's line
+        self.declare_parameter("extrapolate", 1.5)     # m of path beyond the farthest paint seen
         self.declare_parameter("publish_debug", True)
 
         p = lambda name: self.get_parameter(name).value  # noqa: E731
@@ -67,6 +72,10 @@ class LaneDetectionNode(Node):
             spacing=p("waypoint_spacing"),
             min_ahead=p("min_ahead"),
             max_ahead=p("max_ahead"),
+            fit_range=p("fit_range"),
+            min_radius=p("min_radius"),
+            band=p("search_band"),
+            extrapolate=p("extrapolate"),
         )
 
         self._detector = p("detector")
