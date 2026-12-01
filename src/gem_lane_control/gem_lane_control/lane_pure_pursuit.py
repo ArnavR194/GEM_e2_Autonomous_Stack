@@ -3,19 +3,25 @@
 Camera lane following: /lane/path (gem_lane_detection) -> pure pursuit + speed PID -> PACMod.
 
 Adapted from gem_gnss_control/pure_pursuit.py. Kept as-is: joystick enable (LB+RB) / disable (LB),
-PACMod override disengage, disable on shutdown, speed PID + Butterworth filter, e2 kick-start,
+PACMod override disengage, disable on shutdown, speed PID + Butterworth filter, e2 0.3 launch throttle,
 brake ramp, gear-shift-needs-brake rule. Changed:
   * steering follows the camera path in base_link (shifted to the rear axle), no GPS / map frame
   * lane loss: keep following the last path, carried along with the car's own motion (speed +
     steering, bicycle model), at reduced speed for up to coast_distance metres of driving; only
     then brake to a stop. A fixed 0.5 s window left the car stopped on curves, where a stationary
     car never sees the lane again
-  * at a standstill, small steering changes are held (deadband) so the wheels do not hunt
+  * at a standstill, steering changes under standstill_steer_deadband are held so the wheels do not hunt
   * in steady turns, a learned gain scales the front wheel angle so the car does not settle
     outside the curve when it turns less than commanded (SteerGainAdapter)
-  * FORWARD is engaged automatically after enable: hold the brake, shift once PACMod reports more
-    than 50% brake, release (stop() already did this; drive() used to wait for the operator to
-    pull the joystick brake past 50%, so the car sat in neutral for minutes)
+  * FORWARD is engaged automatically after enable: hold shift_brake (0.8), shift once PACMod
+    reports more than 50% brake, or after shift_fallback_s of holding it if the report reads low.
+    With 0.6 held and the report as the only trigger, the e2 never shifted until the operator
+    pulled the joystick brake
+  * launch: from a standstill in FORWARD, hold a fixed base throttle (launch_accel, the e2's 0.3)
+    with the brake released until the car passes launch_exit_speed; only then the speed PID. The
+    e2 does not move on a sustained 0.5, so the old kick-start falling back to the PID after 1 s
+    could leave it sitting
+  * steering command is low-pass filtered (steer_filter_tau) against frame-to-frame lane noise
   * while enabled but not moving for more than a few seconds, the reason is logged
   * the joystick brake is ignored while it reads exactly 0.5 before the trigger was ever moved
     (Linux reports an untouched trigger as 0.0, which joystick_command maps to 50% brake)
@@ -69,7 +75,9 @@ class LanePurePursuit(Node):
         # standstill steering: below this speed, steering changes smaller than the deadband
         # (steering-wheel degrees) are not sent, so the wheels do not hunt while parked
         self.declare_parameter('standstill_speed', 0.2)
-        self.declare_parameter('standstill_steer_deadband', 5.0)
+        self.declare_parameter('standstill_steer_deadband', 30.0)
+        # first-order low-pass on the steering wheel command (s); 0 = off
+        self.declare_parameter('steer_filter_tau', 0.15)
         # curve steering gain: learned in steady turns from the car's offset to the path, so it
         # does not settle outside the loops if it turns less than commanded. 0 = off (gain 1)
         self.declare_parameter('steer_gain_rate', 0.15)
@@ -81,11 +89,16 @@ class LanePurePursuit(Node):
         # stopping
         self.declare_parameter('max_stop_brake', 0.7)
         self.declare_parameter('stop_ramp_duration', 1.5)
-        self.declare_parameter('hold_brake', 0.6)       # brake held when stopped, > 0.5 so FORWARD can be re-engaged
-        # e2 kick-start (see gem_gnss_control/pure_pursuit.py for why this is a fixed value)
-        self.declare_parameter('kick_start_accel', 0.3)
-        self.declare_parameter('kick_start_duration', 1.0)
-        self.declare_parameter('kick_start_speed_threshold', 0.10)
+        self.declare_parameter('hold_brake', 0.6)       # brake held when stopped
+        # engaging FORWARD: PACMod shifts only above 50% brake. Hold shift_brake, shift when the
+        # brake report passes 0.5 or after shift_fallback_s of holding it
+        self.declare_parameter('shift_brake', 0.8)
+        self.declare_parameter('shift_fallback_s', 1.5)
+        # launch from a standstill: fixed base throttle until rolling (the e2 needs exactly ~0.3,
+        # see gem_gnss_control/pure_pursuit.py), then the speed PID
+        self.declare_parameter('launch_accel', 0.3)
+        self.declare_parameter('launch_start_speed', 0.10)   # below this the car counts as stopped
+        self.declare_parameter('launch_exit_speed', 0.5)     # hand over to the PID above this
 
         self.declare_parameter('pid/kp', 0.6)
         self.declare_parameter('pid/ki', 0.0)
@@ -110,15 +123,18 @@ class LanePurePursuit(Node):
         self.memory = PathMemory(self.wheelbase, p('path_fresh_timeout'), p('coast_distance'))
         self.standstill_speed = p('standstill_speed')
         self.standstill_deadband = p('standstill_steer_deadband')
+        self.steer_filter_tau = p('steer_filter_tau')
         self.steer_gain = SteerGainAdapter(rate=p('steer_gain_rate'), lo=p('steer_gain_min'),
                                            hi=p('steer_gain_max'))
         self.speed_limit_timeout = p('speed_limit_timeout')
         self.max_stop_brake = p('max_stop_brake')
         self.ramp_duration = p('stop_ramp_duration')
         self.hold_brake = p('hold_brake')
-        self.kick_start_accel = p('kick_start_accel')
-        self.kick_start_duration = p('kick_start_duration')
-        self.kick_start_speed_threshold = p('kick_start_speed_threshold')
+        self.shift_brake = p('shift_brake')
+        self.shift_fallback_s = p('shift_fallback_s')
+        self.launch_accel = p('launch_accel')
+        self.launch_start_speed = p('launch_start_speed')
+        self.launch_exit_speed = p('launch_exit_speed')
 
         self.pid_speed = PID(kp=p('pid/kp'), ki=p('pid/ki'), kd=p('pid/kd'), wg=p('pid/wg'))
         self.speed_filter = OnlineFilter(cutoff=p('filter/cutoff'), fs=p('filter/fs'), order=p('filter/order'))
@@ -180,8 +196,10 @@ class LanePurePursuit(Node):
         self.current_gear = NEUTRAL
         self.is_stopping = False
         self.stop_start_time = 0.0
-        self.kick_start_active = False
-        self.kick_start_end_time = 0.0
+        self.launching = False
+        self.launch_start_time = 0.0
+        self.engage_start_time = None  # when drive() started holding the brake to shift
+        self.steer_filtered = None     # low-passed steering wheel target (deg)
         self.last_state = None
 
         self.timer = self.create_timer(1.0 / self.rate_hz, self.control_loop)
@@ -341,6 +359,13 @@ class LanePurePursuit(Node):
 
         state, steer_deg, target, target_speed = self.compute(dt)
         if steer_deg is not None:
+            # low-pass the target: lane noise moved the wheel every frame
+            if self.steer_filtered is None or self.steer_filter_tau <= 0.0:
+                self.steer_filtered = steer_deg
+            else:
+                a = dt / (self.steer_filter_tau + dt) if dt > 0.0 else 0.0
+                self.steer_filtered += a * (steer_deg - self.steer_filtered)
+            steer_deg = self.steer_filtered
             current = math.degrees(self.steer_cmd.angular_position)
             parked = abs(self.speed) < self.standstill_speed
             if not parked or abs(steer_deg - current) > self.standstill_deadband:
@@ -366,6 +391,8 @@ class LanePurePursuit(Node):
             self.accel_pub.publish(self.accel_cmd)
             self.turn_cmd.command = 3
             self.turn_pub.publish(self.turn_cmd)
+            self.engage_start_time = None
+            self.launching = False
             self.get_logger().warn('Joystick enabled, Pacmod enabled; engaging FORWARD next')
 
         elif joy_enable == 0 and self.pacmod_enable:
@@ -425,7 +452,7 @@ class LanePurePursuit(Node):
             self.is_stopping = True
             self.stop_start_time = now
             self.pid_speed.reset()
-            self.kick_start_active = False
+            self.launching = False
             self.get_logger().warn(f"Stopping ({reason}), speed {self.speed:.2f} m/s")
         elapsed = now - self.stop_start_time
 
@@ -445,46 +472,63 @@ class LanePurePursuit(Node):
             self.is_stopping = False
             self.get_logger().info("Lane back - resuming")
 
-        # Engage FORWARD before anything else. PACMod only shifts with more than 50% brake, so hold
-        # the brake ourselves (as stop() does), shift once the brake report confirms it, and only
-        # then release and drive. No throttle meanwhile: in neutral it would only rev the motor.
+        # Engage FORWARD before anything else. PACMod only shifts with more than 50% brake: hold
+        # shift_brake, shift once the brake report confirms it (or after shift_fallback_s, in case
+        # the report reads low), then release and launch. No throttle meanwhile.
         if self.current_gear != FORWARD:
+            if self.engage_start_time is None:
+                self.engage_start_time = now
+            held = now - self.engage_start_time
             self.accel_cmd.command = 0.0
-            self.brake_cmd.command = max(self.hold_brake, min(self.brake_value, 0.8))
+            self.brake_cmd.command = max(self.shift_brake, min(self.brake_value, 0.8))
             self.accel_pub.publish(self.accel_cmd)
             self.brake_pub.publish(self.brake_cmd)
-            if self.current_brake > 0.50:
+            if self.current_brake > 0.50 or held > self.shift_fallback_s:
                 self.gear_cmd.command = FORWARD
                 self.gear_pub.publish(self.gear_cmd)
             self.pid_speed.reset()
+            self.launching = False
             self.get_logger().info(
-                f"Engaging FORWARD: holding brake {self.brake_cmd.command:.2f}, brake report "
-                f"{self.current_brake:.2f}, gear report {self.current_gear}", throttle_duration_sec=1.0)
+                f"Engaging FORWARD: brake cmd {self.brake_cmd.command:.2f}, brake report "
+                f"{self.current_brake:.2f}, gear report {self.current_gear}, {held:.1f} s",
+                throttle_duration_sec=1.0)
+            if held > 3.0 * self.shift_fallback_s:
+                self.get_logger().warn(
+                    f"Still not in FORWARD after {held:.0f} s (gear report {self.current_gear}, brake "
+                    f"report {self.current_brake:.2f}): check /pacmod/shift_rpt and /pacmod/brake_rpt",
+                    throttle_duration_sec=3.0)
+            return
+        self.engage_start_time = None
+
+        # Launch: from a standstill hold a fixed base throttle, brake released, until rolling.
+        if self.speed < self.launch_start_speed and target_speed > 0.0 and not self.launching:
+            self.launching = True
+            self.launch_start_time = now
+            self.pid_speed.reset()
+            self.get_logger().info(f"Launch: base throttle {self.launch_accel:.2f} until "
+                                   f"{self.launch_exit_speed:.2f} m/s")
+        if self.launching and (self.speed >= self.launch_exit_speed or target_speed <= 0.0):
+            self.launching = False
+            self.pid_speed.reset()
+            self.get_logger().info(f"Launch done at {self.speed:.2f} m/s after "
+                                   f"{now - self.launch_start_time:.1f} s; speed PID")
+        if self.launching:
+            if now - self.launch_start_time > 5.0:
+                self.get_logger().warn(
+                    f"Launch: {now - self.launch_start_time:.0f} s at throttle {self.launch_accel:.2f} "
+                    f"and still {self.speed:.2f} m/s; brake report {self.current_brake:.2f}",
+                    throttle_duration_sec=3.0)
+            self.accel_cmd.command = self.launch_accel
+            self.brake_cmd.command = min(self.brake_value, 0.8)
+            self.accel_pub.publish(self.accel_cmd)
+            self.brake_pub.publish(self.brake_cmd)
             return
 
         speed_error = target_speed - self.speed
         if abs(speed_error) < 0.05:
             speed_error = 0.0
-        pid_throttle_cmd = self.pid_speed.get_control(now, speed_error)
-        pid_throttle_cmd = max(0.0, min(pid_throttle_cmd, self.max_accel))
-
-        # E2 kick-start: hold exactly kick_start_accel from a standstill (see gem_gnss_control)
-        if (self.vehicle_name == "e2" and self.current_gear == FORWARD
-                and self.speed < self.kick_start_speed_threshold and target_speed > 0.0):
-            if not self.kick_start_active:
-                self.kick_start_active = True
-                self.kick_start_end_time = now + self.kick_start_duration
-                self.get_logger().info(
-                    f"Kick-start: holding accel={self.kick_start_accel:.2f} for up to "
-                    f"{self.kick_start_duration:.1f}s to break static friction")
-            if now < self.kick_start_end_time:
-                throttle_cmd = self.kick_start_accel
-            else:
-                self.kick_start_active = False
-                throttle_cmd = pid_throttle_cmd
-        else:
-            self.kick_start_active = False
-            throttle_cmd = pid_throttle_cmd
+        throttle_cmd = self.pid_speed.get_control(now, speed_error)
+        throttle_cmd = max(0.0, min(throttle_cmd, self.max_accel))
 
         # going faster than allowed (e.g. entering a loop): brake gently instead of coasting
         overspeed = self.speed - target_speed

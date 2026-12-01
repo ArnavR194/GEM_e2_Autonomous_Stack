@@ -24,8 +24,9 @@ ros2 bag play ros_bags/track_run_1 --clock          # another terminal
 ros2 launch gem_lane_control lane_following.launch.py                    # classical detector
 ros2 launch gem_lane_control lane_following.launch.py detector:=enet     # SimpleENet
 ros2 launch gem_lane_control lane_following.launch.py stop_signs:=true   # + stop at stop signs
-# LB+RB on the joystick to enable PACMod. The controller then holds the brake, shifts to
-# FORWARD by itself (PACMod needs > 50% brake to shift) and drives off within ~1 s.
+# LB+RB on the joystick to enable PACMod. The controller then holds 0.8 brake, shifts to
+# FORWARD by itself (PACMod needs > 50% brake to shift; at most ~1.5 s), releases the brake and
+# launches at a fixed 0.3 throttle until 0.5 m/s, then hands over to the speed PID.
 # LB to disengage; grabbing the wheel or pedals also disengages.
 # Enabled but not moving for > 3 s: the controller logs why ("Not moving for N s: ...").
 ```
@@ -88,9 +89,16 @@ tests.
    3 m ahead of `base_link`.
 3. **Target speed:** `min(desired_speed, √(a_lat_max / |κ|), hold speed, external limit)`. It
    slows for the loops and brakes gently if the car is more than 0.3 m/s over.
-4. **Speed PID, Butterworth filter and e2 kick-start:** unchanged from `gem_gnss_control`.
-5. **Standstill steering:** below 0.2 m/s, steering changes smaller than 5 steering-wheel degrees
-   are not sent, so the wheels don't hunt on lane-path noise before the car moves.
+4. **Speed PID and Butterworth filter:** unchanged from `gem_gnss_control`. **Launch:** from a
+   standstill the throttle is held at `launch_accel` (0.3, the e2's calibrated value) with the
+   brake released until `launch_exit_speed` (0.5 m/s). The GNSS kick-start fell back to the PID
+   after 1 s, and the e2 does not move on the PID's sustained 0.5.
+5. **Steering smoothing:** the steering-wheel target is low-pass filtered (`steer_filter_tau`,
+   0.15 s). Below 0.2 m/s, changes smaller than 30 steering-wheel degrees (~1.4° at the wheels)
+   are not sent, so the wheels don't hunt on lane-path noise before the car moves. Most of the
+   wiggle is lane noise: replaying `e2_run2`, the commanded wheel rate with `main`'s sliding-window
+   tracker was 32°/s median and 805°/s at the 95th percentile, vs 11°/s and 157°/s with the arc
+   lane model.
 6. **Joystick brake:** an untouched Xbox trigger reads 0.0 on Linux, which `joystick_command`
    turns into exactly 0.5 brake. That value is ignored until the trigger has moved once;
    otherwise the car tries to drive against half brake on startup.

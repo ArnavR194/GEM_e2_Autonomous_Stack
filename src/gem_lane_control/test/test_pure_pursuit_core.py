@@ -157,3 +157,11 @@ def test_steer_gain_learns_only_in_a_steady_turn():
     for _ in range(100):                               # outside a RIGHT curve: path is right (-)
         ad2.update(-0.4, -k, 1.5, 0.05)
     assert ad2.gain > 1.05
+
+
+def test_speed_filter_starts_at_first_sample():
+    from gem_lane_control.pure_pursuit_core import OnlineFilter
+    f = OnlineFilter(cutoff=1.2, fs=30.0, order=4)
+    assert abs(f.get_data(0.0)) < 1e-9          # stopped car reads 0, not ~1 m/s
+    g = OnlineFilter(cutoff=1.2, fs=30.0, order=4)
+    assert abs(g.get_data(2.0) - 2.0) < 1e-6

@@ -50,14 +50,21 @@ class PID:
 
 
 class OnlineFilter:
-    """Same as gem_gnss_control.pure_pursuit.OnlineFilter (Butterworth low-pass on speed)."""
+    """
+    gem_gnss_control.pure_pursuit.OnlineFilter (Butterworth low-pass on speed), except that the
+    filter starts at the first sample. The original's lfilter_zi state is the steady state for an
+    input of 1.0, so a stopped car read ~1 m/s for the first second after the node started.
+    """
     def __init__(self, cutoff, fs, order):
         nyq = 0.5 * fs
         normal_cutoff = cutoff / nyq
         self.b, self.a = signal.butter(order, normal_cutoff, btype='low', analog=False)
-        self.z = signal.lfilter_zi(self.b, self.a)
+        self.zi = signal.lfilter_zi(self.b, self.a)
+        self.z = None
 
     def get_data(self, data):
+        if self.z is None:
+            self.z = self.zi * data
         filted, self.z = signal.lfilter(self.b, self.a, [data], zi=self.z)
         return filted[0]
 
