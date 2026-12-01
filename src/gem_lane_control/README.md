@@ -111,10 +111,57 @@ tests.
 it. A limit of 0 brakes to a stop. If the topic goes silent for more than 0.5 s, the controller
 also stops, as a fail-safe. Milestones 4–5 (stop sign, pedestrians) plug in here.
 
+## Run statistics (presentation numbers)
+
+Record every autonomous run, then turn the bag into statistics, a 20 Hz CSV and plots with
+`scripts/analyze_run.py` (no ROS needed: `pip install numpy scipy matplotlib mcap mcap-ros2-support`).
+
+```bash
+# record (start before LB+RB so the startup is in it)
+ros2 bag record -s mcap -o run_N \
+  /zed/zed_node/rgb/camera_info /tf /tf_static \
+  /pacmod/vehicle_speed_rpt /pacmod/steering_rpt /pacmod/steering_cmd /pacmod/accel_cmd \
+  /pacmod/brake_cmd /pacmod/brake_rpt /pacmod/shift_rpt /pacmod/global_rpt /pacmod/enabled \
+  /joystick/brake_value /lane/path /lane/status /lane_control/state /lane_control/target_speed \
+  /lane_control/cross_track /lane_control/heading_error /lane_control/curvature \
+  /lane_control/steer_gain /behavior/status /perception/obstacles /navsatfix /insnavgeod
+# add /zed/zed_node/rgb/image_rect_color for replays / ENet training (~1.7 GB per minute)
+
+python3 scripts/analyze_run.py analyze run_N --out results/run_N --sections "cone loop:20-32"
+python3 scripts/analyze_run.py compare results/run_M results/run_N --out results/compare
+```
+
+`analyze` writes `summary.md` / `summary.json`, `timeline.csv` (one row per 50 ms: speed, target,
+steering command and report, cross-track and heading error, path offset, state, autonomous flag)
+and `plots/` (`overview.png`, `distributions.png`, `lane_gaps.png`). `compare` makes a table and bar
+charts across runs (for example `main`'s tracker vs the arc model, classical vs ENet).
+
+| group | statistic | from |
+|---|---|---|
+| perception | path availability, tracker mode (both / one line / lost), lane width, frame-to-frame path jump 5 m ahead, lane-loss gaps in metres driven, camera-to-path latency, detector time | `/lane/path`, `/lane/status` |
+| lateral | cross-track and heading error (RMS, mean, 95th pct, max), per section (straight / curve by path curvature, plus `--sections` windows) | `/lane_control/cross_track`, `heading_error`, `curvature` |
+| lateral effort | front-wheel angle RMS, steering-wheel rate RMS / 95th pct, steering travel per metre, wiggle (RMS deviation from a 1 s average), reversals per second, actuator lag and error, lateral acceleration | `/pacmod/steering_cmd`, `steering_rpt`, speed |
+| longitudinal | speed error RMS, mean speed, startup time (LB+RB to moving) | `target_speed`, speed, `/pacmod/enabled` |
+| system | autonomous distance and share, takeovers (override, LB while moving) per km, lane-control states, stop-logic states and stop count | `/pacmod/*`, `/lane_control/state`, `/behavior/status` |
+
+Control statistics only count autonomous driving: PACMod enabled, no override, faster than 0.3 m/s.
+
+**The camera cross-track error is relative to the lane the car detected.** A detection error does
+not show up in it. For true error, record GNSS (`/navsatfix`) while the camera drives, plus one slow,
+carefully centred lap driven by hand as the reference, and pass that bag as `--reference`: the
+cross-track error is then the GNSS distance to the reference lap (GNSS is used for evaluation
+only, never for control). Detection accuracy itself: segmentation IoU on hand-checked held-out
+frames (see `gem_lane_detection/README.md`).
+
+Older bags without `/lane/path` (e.g. `e2_run2`): `--replay-detection classical|enet` runs lane
+detection on the images first, for the perception statistics. On `e2_run2` with the arc model and
+the classical detector: path in 87% of frames (both lines 42%, one line 45%), lane width median
+3.13 m, path jump 5 m ahead 95th pct 0.16 m, 23 gaps with the longest 4.5 m of driving.
+
 ## Tests
 
 ```bash
-python3 -m pytest test/                       # maths: no ROS needed
+python3 -m pytest test/                       # maths and run statistics: no ROS needed
 python3 scripts/replay_on_bag.py ../../ros_bags/track_run_1 --out /tmp/replay.csv --detector classical
 ```
 

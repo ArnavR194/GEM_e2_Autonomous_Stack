@@ -157,12 +157,16 @@ def pure_pursuit_steer(path_base_link, speed, look_ahead, wheelbase, rear_axle_o
     }
 
 
-def cross_track_error(path_base_link, fit_length=5.0, max_rms=0.02):
+def path_offset_heading(path_base_link, fit_length=5.0, max_rms=0.02):
     """
-    Signed distance (m, + = path is LEFT of the car) from base_link to the path, extrapolated back
-    from the first `fit_length` metres of waypoints (the camera path starts ~3 m ahead).
-    The near path is fitted with a circle (a line if nearly straight), so on a loop the estimate
-    is the radial offset from the lane centre.
+    (cross-track error, heading error) of base_link relative to the path, or None.
+
+    cross-track: signed distance (m, + = path is LEFT of the car) from base_link to the path,
+    extrapolated back from the first `fit_length` metres of waypoints (the camera path starts
+    ~3 m ahead). The near path is fitted with a circle (a line if nearly straight), so on a loop
+    the estimate is the radial offset from the lane centre.
+    heading: angle (rad, + = path heads LEFT of the car's x axis) of the path's tangent at that
+    nearest point.
 
     Only meaningful where the path has constant curvature: across a straight-to-loop transition
     the extrapolated circle misses the car by up to ~1 m (simulation). So None is returned when
@@ -181,6 +185,7 @@ def cross_track_error(path_base_link, fit_length=5.0, max_rms=0.02):
     n = np.array([-d[1], d[0]])
     rms = math.sqrt(np.mean(((P - P[0]) @ n) ** 2))
     foot = P[0] - (P[0] @ d) * d
+    tangent = d
     if rms > 0.5 * max_rms:
         # algebraic circle fit x^2 + y^2 + D x + E y + F = 0, centred for conditioning
         m = P.mean(axis=0)
@@ -198,10 +203,21 @@ def cross_track_error(path_base_link, fit_length=5.0, max_rms=0.02):
         if dist < 1e-6:
             return None
         foot = c * (1 - r / dist)          # point of the circle nearest the car
+        radial = foot - c
+        tangent = np.array([-radial[1], radial[0]])
+        if tangent @ (P[-1] - P[0]) < 0:   # point it the way the path runs
+            tangent = -tangent
     if rms > max_rms:
         return None
     # which side: the foot point's lateral coordinate, with its sign
-    return float(np.hypot(*foot) * np.sign(foot[1])) if abs(foot[1]) > 1e-9 else 0.0
+    xte = float(np.hypot(*foot) * np.sign(foot[1])) if abs(foot[1]) > 1e-9 else 0.0
+    return xte, float(math.atan2(tangent[1], tangent[0]))
+
+
+def cross_track_error(path_base_link, fit_length=5.0, max_rms=0.02):
+    """Signed cross-track error (m, + = path LEFT of the car) or None; see path_offset_heading."""
+    r = path_offset_heading(path_base_link, fit_length, max_rms)
+    return None if r is None else r[0]
 
 
 class SteerGainAdapter:

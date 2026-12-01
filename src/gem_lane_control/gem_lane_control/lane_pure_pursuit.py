@@ -45,7 +45,7 @@ from pacmod2_msgs.msg import (PositionWithSpeed, VehicleSpeedRpt, GlobalCmd, Sys
                               SystemCmdInt, GlobalRpt, SystemRptFloat, SystemRptInt)
 
 from .pure_pursuit_core import (PID, OnlineFilter, PathMemory, SteerGainAdapter,
-                                cross_track_error, curvature_speed_limit, front2steer,
+                                curvature_speed_limit, front2steer, path_offset_heading,
                                 pure_pursuit_steer, steer2front)
 
 FORWARD, NEUTRAL = 3, 2
@@ -173,6 +173,8 @@ class LanePurePursuit(Node):
         self.speed_target_pub = self.create_publisher(Float32, '/lane_control/target_speed', 10)
         self.gain_pub = self.create_publisher(Float32, '/lane_control/steer_gain', 10)
         self.xte_pub = self.create_publisher(Float32, '/lane_control/cross_track', 10)
+        self.heading_pub = self.create_publisher(Float32, '/lane_control/heading_error', 10)
+        self.curvature_pub = self.create_publisher(Float32, '/lane_control/curvature', 10)
 
         # Commands
         self.global_cmd = GlobalCmd(enable=False, clear_override=True, ignore_override=False)
@@ -333,10 +335,14 @@ class LanePurePursuit(Node):
         if cmd is None:
             return "stop_no_path_ahead", None, None, 0.0
         # learn the curve steering gain only from camera paths (not the remembered one)
-        xte = cross_track_error(path) if state == "track" else None
+        offset = path_offset_heading(path) if state == "track" else None
+        xte = None if offset is None else offset[0]
         gain = self.steer_gain.update(xte, cmd["curvature"], self.speed, dt if state == "track" else 0.0)
-        if xte is not None:
-            self.xte_pub.publish(Float32(data=float(xte)))
+        if offset is not None:
+            # for run analysis (scripts/analyze_run.py): + = lane centre / lane direction LEFT of car
+            self.xte_pub.publish(Float32(data=float(offset[0])))
+            self.heading_pub.publish(Float32(data=float(offset[1])))
+        self.curvature_pub.publish(Float32(data=float(cmd["curvature"])))
         self.gain_pub.publish(Float32(data=float(gain)))
         cmd["steering_wheel_deg"] = front2steer(cmd["front_wheel_deg"] * gain)
 

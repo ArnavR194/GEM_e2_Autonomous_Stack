@@ -7,6 +7,9 @@ ROS 2 lane detection node (adapted from MP1 lane_detect.py).
 Subscribes:  image_topic (sensor_msgs/Image, default /zed/zed_node/rgb/image_rect_color)
 Publishes:   /lane/path        nav_msgs/Path    waypoints (x fwd, y left) in base_link, z = 0
              /lane/debug_image sensor_msgs/Image camera overlay | BEV (only if publish_debug)
+             /lane/status      std_msgs/String  JSON per frame: image stamp, tracker mode
+                                                (both/left/right/lost), lane width, whether a
+                                                path was published, processing time (ms)
 
 Nothing is published on /lane/path when the lane is lost; the controller's watchdog decides
 what to do when the path goes stale.
@@ -16,6 +19,7 @@ rear axle, so it must add rear_axle_offset (0.87 m on the e2) to x.
 """
 import json
 import os
+import time
 
 import cv2
 import numpy as np
@@ -24,6 +28,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image
+from std_msgs.msg import String
 from nav_msgs.msg import Path
 from geometry_msgs.msg import PoseStamped
 from cv_bridge import CvBridge
@@ -98,12 +103,15 @@ class LaneDetectionNode(Node):
 
         self._path_pub = self.create_publisher(Path, "/lane/path", 10)
         self._debug_pub = self.create_publisher(Image, "/lane/debug_image", 1)
+        # per-frame tracker status for run analysis (scripts/analyze_run.py), JSON in a String
+        self._status_pub = self.create_publisher(String, "/lane/status", 10)
         self.create_subscription(Image, p("image_topic"), self._on_image, qos_profile_sensor_data)
 
         self._last_mode = None
         self.get_logger().info(f"lane detection ({self._detector}) on {p('image_topic')}")
 
     def _on_image(self, msg):
+        t0 = time.monotonic()
         image = self._bridge.imgmsg_to_cv2(msg, "bgr8")
         mask = self._segment(image)
         out = self._est.update(mask)
@@ -114,6 +122,11 @@ class LaneDetectionNode(Node):
 
         if out["waypoints"] is not None:
             self._path_pub.publish(self._to_path(out["waypoints"], msg.header.stamp))
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        self._status_pub.publish(String(data=json.dumps({
+            "stamp": stamp, "mode": out["mode"], "lane_width": float(out["lane_width"]),
+            "path": out["waypoints"] is not None,
+            "detector_ms": round(1000.0 * (time.monotonic() - t0), 1)})))
 
         if self._publish_debug and self._debug_pub.get_subscription_count() > 0:
             self._debug_pub.publish(self._debug_image(image, out, msg.header))

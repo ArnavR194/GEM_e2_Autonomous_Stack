@@ -165,3 +165,19 @@ def test_speed_filter_starts_at_first_sample():
     assert abs(f.get_data(0.0)) < 1e-9          # stopped car reads 0, not ~1 m/s
     g = OnlineFilter(cutoff=1.2, fs=30.0, order=4)
     assert abs(g.get_data(2.0) - 2.0) < 1e-6
+
+
+def test_heading_error_line_and_circle():
+    from gem_lane_control.pure_pursuit_core import path_offset_heading
+    # straight lane 0.5 m to the left, turned 5 deg left
+    a = math.radians(5.0)
+    s = np.arange(0.0, 6.0, 0.5)
+    line = np.stack((3.0 + s * math.cos(a), 0.5 + 3.0 * math.tan(a) + s * math.sin(a)), axis=1)
+    xte, head = path_offset_heading(line)
+    assert abs(head - a) < 1e-6
+    assert xte > 0
+    # left loop of radius 5 m through the car: heading 0 at the car, xte 0
+    th = np.arange(0.6, 1.6, 0.1)
+    circle = np.stack((5.0 * np.sin(th), 5.0 - 5.0 * np.cos(th)), axis=1)
+    xte, head = path_offset_heading(circle)
+    assert abs(xte) < 1e-3 and abs(head) < 1e-3
