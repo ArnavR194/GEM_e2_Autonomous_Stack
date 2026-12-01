@@ -48,7 +48,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--detector", choices=["classical", "enet"], default="enet")
     ap.add_argument("--model", default=os.path.join(HERE, "..", "..", "gem_lane_detection", "models",
-                                                    "simple_enet_gray_track.pth"))
+                                                    "simple_enet_gray_track_v2.pth"))
     ap.add_argument("--in-channels", type=int, default=1)
     ap.add_argument("--look-ahead", type=float, default=5.0)
     ap.add_argument("--desired-speed", type=float, default=1.5)

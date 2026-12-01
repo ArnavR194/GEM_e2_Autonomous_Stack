@@ -42,7 +42,7 @@ class LaneDetectionNode(Node):
         share = get_package_share_directory("gem_lane_detection")
         self.declare_parameter("image_topic", "/zed/zed_node/rgb/image_rect_color")
         self.declare_parameter("detector", "classical")  # "classical" or "enet"
-        self.declare_parameter("model_path", os.path.join(share, "models", "simple_enet_gray_track.pth"))
+        self.declare_parameter("model_path", os.path.join(share, "models", "simple_enet_gray_track_v2.pth"))
         self.declare_parameter("model_in_channels", 1)    # 1 = MP1 grayscale weights, 3 = RGB
         self.declare_parameter("bev_config", os.path.join(share, "config", "bev_config.json"))
         self.declare_parameter("frame_id", "base_link")
