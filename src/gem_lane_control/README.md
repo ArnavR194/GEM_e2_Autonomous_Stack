@@ -59,10 +59,11 @@ tests.
    `/pacmod/steering_rpt`, or the steering command if there is no report; kinematic bicycle model).
    - path ≤ 0.3 s old: **track**
    - older: **coast**. Follow the remembered path at `hold_speed` (0.8 m/s) for up to
-     `coast_distance` (4 m) of driving. The budget is distance, not time, so a car that is stopped
+     `coast_distance` (5 m) of driving. The budget is distance, not time, so a car that is stopped
      or creeping while the lane is missing does not use it up, and on a curve the path keeps
      curving with the car.
    - budget used up, or no path yet: **stop**
+   On `e2_run2` (new track, low sun) the longest gaps with the arc lane model were 4.2-4.5 m.
    The old rule (hold 0.5 s, assume straight-line motion, then stop) left the car parked on
    curves: a stopped car keeps seeing the same view, so the lane never came back. On
    `track_run_1` every lane gap was bridged within 1.6-3.5 m of driving.

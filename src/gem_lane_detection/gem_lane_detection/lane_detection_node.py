@@ -32,7 +32,6 @@ from ament_index_python.packages import get_package_share_directory
 from .classical import detect_lane_pixels
 from .lane_estimator import LaneEstimator
 from .line_fit import final_viz, bev_viz
-from .arc_tracker import arc_points
 
 
 class LaneDetectionNode(Node):
@@ -53,6 +52,11 @@ class LaneDetectionNode(Node):
         self.declare_parameter("waypoint_spacing", 0.5)
         self.declare_parameter("min_ahead", 3.0)
         self.declare_parameter("max_ahead", 10.0)
+        # arc lane model (see lane_estimator.py)
+        self.declare_parameter("fit_range", 8.0)       # only paint up to this far ahead is fitted
+        self.declare_parameter("min_radius", 2.5)      # tighter arcs are rejected
+        self.declare_parameter("search_band", 0.4)     # m around last frame's line
+        self.declare_parameter("extrapolate", 1.5)     # m of path beyond the farthest paint seen
         self.declare_parameter("publish_debug", True)
 
         p = lambda name: self.get_parameter(name).value  # noqa: E731
@@ -68,6 +72,10 @@ class LaneDetectionNode(Node):
             spacing=p("waypoint_spacing"),
             min_ahead=p("min_ahead"),
             max_ahead=p("max_ahead"),
+            fit_range=p("fit_range"),
+            min_radius=p("min_radius"),
+            band=p("search_band"),
+            extrapolate=p("extrapolate"),
         )
 
         self._detector = p("detector")
@@ -139,20 +147,6 @@ class LaneDetectionNode(Node):
             for x, y in out["waypoints"]:
                 col = int(est.bev_w / 2 - y / est.Sx)
                 cv2.circle(bev, (col, int(est.m_to_row(x))), 4, (0, 255, 0), -1)
-
-        arc = out.get("arc")
-        if arc is not None:
-            s = np.arange(0.0, arc["s_end"], 0.1)
-            c = arc_points(arc["params"], est.near, s)
-            th = arc["params"][1] + arc["params"][2] * s
-            n = np.stack((-np.sin(th), np.cos(th)), axis=1)          # left normal
-            for sign, color in ((1, (255, 120, 120)), (-1, (120, 120, 255))):
-                q = c + sign * 0.5 * out["lane_width"] * n
-                cols = (est.bev_w / 2 - q[:, 1] / est.Sx).astype(int)
-                rows = est.m_to_row(q[:, 0]).astype(int)
-                for r_, c_ in zip(rows, cols):
-                    cv2.circle(bev, (int(c_), int(r_)), 1, color, -1)
-
         bev = cv2.resize(bev, (int(bev.shape[1] * image.shape[0] / bev.shape[0]), image.shape[0]))
         panel = np.hstack((cam, bev))
         cv2.putText(panel, f"{out['mode']}  w={out['lane_width']:.2f} m", (10, 25),

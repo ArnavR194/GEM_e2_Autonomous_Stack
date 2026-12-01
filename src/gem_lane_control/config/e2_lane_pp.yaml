@@ -15,9 +15,10 @@ lane_pure_pursuit:
     max_accel: 0.5
     # lane loss: a path older than path_fresh_timeout counts as lost. The car keeps following the
     # last path, moved with its own motion (speed + steering), at hold_speed for up to
-    # coast_distance metres of driving, then brakes. track_run_1 gaps were all < 3.5 m.
+    # coast_distance metres of driving, then brakes. track_run_1 gaps were all < 3.5 m; with the arc
+    # lane model e2_run2 (new track) has gaps of 4.2-4.5 m driving into low sun.
     path_fresh_timeout: 0.3
-    coast_distance: 4.0
+    coast_distance: 5.0
     # at a standstill (< standstill_speed m/s) steering changes smaller than this many
     # steering-wheel degrees are not sent, so the wheels do not hunt before the car moves
     standstill_speed: 0.2
