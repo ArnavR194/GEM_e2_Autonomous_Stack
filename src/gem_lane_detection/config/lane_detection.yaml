@@ -3,7 +3,8 @@ lane_detection:
     image_topic: /zed/zed_node/rgb/image_rect_color
     # "classical" (white-paint threshold, no training needed) or "enet" (SimpleENet from MP1)
     detector: classical
-    # default: models/simple_enet_gray_track.pth (grayscale, fine-tuned on track_run_1, val lane IoU 0.77)
+    # default: models/simple_enet_gray_track_v2.pth (grayscale, track_run_1 + e2_run2 lap 1, val lane IoU 0.81)
+    # previous: models/simple_enet_gray_track.pth (track_run_1 only, val lane IoU 0.77)
     # model_path: /path/to/other.pth   (models/simple_enet_sim_gray.pth = original MP1 sim weights)
     # 1 for the MP1 sim-trained grayscale weights, 3 after retraining on track frames in RGB
     model_in_channels: 1

@@ -20,7 +20,7 @@ import cv2
 
 
 def detect_lane_pixels(image, tophat_thresh=20, tophat_ksize=15, chroma_max=50,
-                       sobel_thresh=15, horizon_row=None):
+                       sobel_thresh=15, horizon_row=None, shade_chroma_max=None):
     """
     :param image: BGR camera image
     :param tophat_thresh: minimum brightness above the local background (0-255)
@@ -28,6 +28,9 @@ def detect_lane_pixels(image, tophat_thresh=20, tophat_ksize=15, chroma_max=50,
     :param chroma_max: maximum max(B,G,R) - min(B,G,R) for "white"
     :param sobel_thresh: minimum gradient magnitude of the lightness near a paint pixel
     :param horizon_row: rows above this are zeroed (sky / buildings); None keeps everything
+    :param shade_chroma_max: if set, bluish pixels (B >= G >= R) may have chroma up to this value.
+        Paint in a shadow is lit only by the blue sky (chroma 55-62 inside the car's own shadow on
+        e2_run2), so chroma_max alone drops it. None keeps the plain chroma_max test.
     """
     light = cv2.cvtColor(image, cv2.COLOR_BGR2HLS)[:, :, 1]
     chroma = image.max(axis=2).astype(np.int16) - image.min(axis=2)
@@ -44,7 +47,12 @@ def detect_lane_pixels(image, tophat_thresh=20, tophat_ksize=15, chroma_max=50,
     # a paint pixel's own centre has ~0 gradient; dilate so its edges cover it
     edges = cv2.dilate((np.hypot(gx, gy) > sobel_thresh).astype(np.uint8), np.ones((7, 7), np.uint8))
 
-    mask = (tophat > tophat_thresh) & (chroma < chroma_max) & (edges > 0)
+    white = chroma < chroma_max
+    if shade_chroma_max is not None:
+        b, g, r = (image[:, :, i].astype(np.int16) for i in range(3))
+        white |= (b >= g) & (g >= r) & (chroma < shade_chroma_max)
+
+    mask = (tophat > tophat_thresh) & white & (edges > 0)
     mask = mask.astype(np.uint8)
     # remove 1-px speckle in either direction
     mask = mask & (cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 1), np.uint8))

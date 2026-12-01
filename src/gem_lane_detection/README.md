@@ -101,6 +101,22 @@ Caveats:
 | training | class weight 5, no augmentation | class weight 15 + Dice, flip/brightness/colour/blur augmentation (train split only) |
 | output | XTE / heading error printed | `nav_msgs/Path` waypoints + debug image |
 
+**`simple_enet_gray_track_v2.pth` (default for `detector:=enet`):** fine-tuned from
+`simple_enet_gray_track.pth` for 30 epochs on track_run_1 (239 corrected frames) plus lap 1 of
+`e2_run2` (270 auto-labelled frames, new track, low sun); best val lane IoU 0.81 (epoch 22).
+Lap 2 of `e2_run2` was held out completely:
+
+| detector | pixel IoU vs auto-labels | path (arc model) | path on paint | longest gap |
+|---|---|---|---|---|
+| classical | 0.601 | 89% | 5.3% | 4.6 m |
+| `simple_enet_gray_track.pth` | 0.556 | 89% | 4.5% | 4.6 m |
+| `simple_enet_gray_track_v2.pth` | 0.599 | 88% | 4.3% | 4.6 m |
+
+v2 is better than v1 on the new track and level with classical, so classical stays the default
+detector. Both comparisons lean towards classical: the lap 2 labels come from `relabel.py` (built
+on the classical detector) and "on paint" uses the classical mask as the paint reference.
+Hand-checking the lap 2 labels with `review_masks.py` would make the test fair.
+
 `models/simple_enet_sim_gray.pth` holds the MP1 weights (grayscale, trained in the sim).
 Load it with `model_in_channels: 1`.
 
@@ -120,10 +136,23 @@ python3 scripts/review_masks.py --dataset_path data/track
 python3 scripts/train.py --data data/track --reviewed-only \
     --in-channels 1 --init models/simple_enet_sim_gray.pth --out data/checkpoints
 cp data/checkpoints/best.pth models/simple_enet_gray_track.pth
+# v2: a new bag gets its own folder (relabel.py overwrites every mask in the folder it is given),
+# then train on a folder of symlinks to both (data/train_v2), starting from the v1 weights:
+python3 scripts/extract_bag_frames.py ~/bags/e2_run2 --out data/e2_run2 --every 10
+python3 scripts/relabel.py --dataset_path data/e2_run2
+python3 scripts/train.py --data data/train_v2 --in-channels 1 \
+    --init models/simple_enet_gray_track.pth --out data/ck_v2_gray
 # 5. set model_path (and model_in_channels) in config/lane_detection.yaml, then compare end to end:
 python3 scripts/run_on_bag.py ../../ros_bags/track_run_1 --out /tmp/enet --detector enet \
     --model models/simple_enet_gray_track.pth --in-channels 1
 ```
+
+**New-track labelling (e2_run2), in `relabel.py`:** paint in the car's own shadow is lit only by
+the blue sky (chroma 55-62), so bluish pixels may reach chroma 90 (`classical.detect_lane_pixels`
+`shade_chroma_max`, off by default so the live detector is unchanged); a second, 31 px top-hat
+pass below row 290 finds the wide paint nearest the car; blobs much thicker than paint can be at
+their distance are dropped; and the vegetation hue floor is 25 (facing the low sun the whole road
+turns amber, H 11-18, and its paint was being dropped).
 
 **Why MP1's labelling had to change:** MP1 thresholded white as V ≥ 190, S ≤ 40 in HSV. On the
 real track the paint's median V is about 181, and the brightest 10% of the concrete is V ≥ 154. No
