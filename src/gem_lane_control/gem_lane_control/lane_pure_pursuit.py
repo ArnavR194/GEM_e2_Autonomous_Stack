@@ -36,6 +36,7 @@ brake ramp, gear-shift-needs-brake rule. Changed:
   * target speed = min(desired_speed, curvature limit, optional external limit from stop logic)
   * dry_run: compute and publish debug topics only, never command PACMod (for bag replay)
 """
+import json
 import math
 
 import numpy as np
@@ -84,6 +85,11 @@ class LanePurePursuit(Node):
         self.declare_parameter('standstill_steer_deadband', 30.0)
         # first-order low-pass on the steering wheel command (s); 0 = off
         self.declare_parameter('steer_filter_tau', 0.15)
+        # steering-wheel rate limit sent to PACMod (rad/s); 4.0 = gem_gnss_control's value
+        self.declare_parameter('steer_rate_limit', 4.0)
+        # move each new lane path forward by the car's motion since its image was taken
+        # (camera + detector latency, 0.1-0.25 s), so the steering does not act on a stale view
+        self.declare_parameter('latency_compensation', False)
         # curve steering gain: learned in steady turns from the car's offset to the path, so it
         # does not settle outside the loops if it turns less than commanded. 0 = off (gain 1)
         self.declare_parameter('steer_gain_rate', 0.15)
@@ -145,6 +151,7 @@ class LanePurePursuit(Node):
         self.standstill_speed = p('standstill_speed')
         self.standstill_deadband = p('standstill_steer_deadband')
         self.steer_filter_tau = p('steer_filter_tau')
+        self.latency_compensation = bool(p('latency_compensation'))
         self.steer_gain = SteerGainAdapter(rate=p('steer_gain_rate'), lo=p('steer_gain_min'),
                                            hi=p('steer_gain_max'))
         self.speed_limit_timeout = p('speed_limit_timeout')
@@ -191,6 +198,10 @@ class LanePurePursuit(Node):
         self.speed_limit_time = None
         if p('speed_limit_topic'):
             self.create_subscription(Float32, p('speed_limit_topic'), self.speed_limit_callback, 10)
+            # the stop logic's state and reason, so the log says why it holds the car
+            self.create_subscription(String, '/behavior/status', self.behavior_status_callback, 10)
+        self.behavior_state = None
+        self.behavior_reason = ''
         self.use_speed_limit = bool(p('speed_limit_topic'))
 
         # Publishers
@@ -216,7 +227,8 @@ class LanePurePursuit(Node):
         self.brake_cmd = SystemCmdFloat(command=0.0)
         self.accel_cmd = SystemCmdFloat(command=0.0)
         self.turn_cmd = SystemCmdInt(command=1)  # no signal
-        self.steer_cmd = PositionWithSpeed(angular_position=0.0, angular_velocity_limit=4.0)
+        self.steer_cmd = PositionWithSpeed(angular_position=0.0,
+                                           angular_velocity_limit=float(p('steer_rate_limit')))
 
         # State
         self.speed = 0.0
@@ -282,7 +294,12 @@ class LanePurePursuit(Node):
         # freshness by arrival time, not the image stamp: camera-to-path latency (0.1-0.25 s)
         # plus the frame interval pushed the image age past path_fresh_timeout every other
         # frame, flipping track/coast and dropping the target to hold_speed (sim_lap.py)
-        self.memory.set_path(path, self.now_sec())
+        now = self.now_sec()
+        self.memory.set_path(path, now)
+        if self.latency_compensation:
+            lag = now - Time.from_msg(msg.header.stamp).nanoseconds * 1e-9
+            if 0.0 < lag < 0.5:   # outside this the clocks disagree: skip
+                self.memory.advance(self.speed, self.front_wheel_rad(), lag)
 
     def speed_callback(self, msg):
         self.speed = self.speed_filter.get_data(msg.vehicle_speed)
@@ -290,6 +307,17 @@ class LanePurePursuit(Node):
     def speed_limit_callback(self, msg):
         self.speed_limit = msg.data
         self.speed_limit_time = self.get_clock().now()
+
+    def behavior_status_callback(self, msg):
+        try:
+            status = json.loads(msg.data)
+        except ValueError:
+            return
+        state, reason = status.get('state'), status.get('reason', '')
+        if state != self.behavior_state:
+            self.get_logger().info(f"stop logic: {state} ({reason}), speed limit "
+                                   f"{status.get('target_speed_mps', float('nan')):.2f} m/s")
+        self.behavior_state, self.behavior_reason = state, reason
 
     def enable_callback(self, msg):
         self.pacmod_enable = msg.data
@@ -507,7 +535,8 @@ class LanePurePursuit(Node):
         if state == "stop_lane_lost":
             why += "; no lane path: check /lane/path, /lane/status and /lane/debug_image"
         elif state == "stop_speed_limit":
-            why += "; the stop logic requests speed 0: ros2 topic echo /behavior/status"
+            why += (f"; the stop logic requests speed 0: {self.behavior_state or 'no /behavior/status'}"
+                    f" ({self.behavior_reason})")
         elif state.startswith("stop"):
             why += f"; {state}: the lane path has no point ahead of the car"
         why += (f"; gear {self.current_gear}, throttle {self.accel_cmd.command:.2f}, brake cmd "

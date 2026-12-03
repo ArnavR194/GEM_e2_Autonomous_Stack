@@ -42,6 +42,10 @@ class Config:
     # last seen at most this far from the stop point, finish the approach on measured distance
     # travelled (speed report x dt) instead of waiting forever for it to reappear.
     sign_dead_reckon_m: float = 3.0
+    # After a served stop, no new sign stop until the car has driven this far (standoff + past
+    # the sign). The tracker can give the same sign a new ID after the stop; without this the car
+    # saw a 'new' sign at its stop point and stopped again, over and over.
+    sign_rearm_m: float = 6.0
     required_pedestrians: int = 2
     ped_exit_frames: int = 3
     ped_exit_confirm_s: float = 0.3
@@ -147,6 +151,7 @@ class StopLogic:
         self._pedestrians = {}
         self._crossed = set()
         self._clear_since = None
+        self._driven_since_served = None   # metres driven since the last served sign stop
 
     def step(self, *, now, frame, speed_mps, speed_stamp, lane_stamp):
         c = self.config
@@ -200,6 +205,8 @@ class StopLogic:
 
         if self._sign is not None:
             self._sign.travelled_m += abs(speed_mps) * dt
+        if self._driven_since_served is not None:
+            self._driven_since_served += abs(speed_mps) * dt
 
         if frame.stamp != self._last_frame:
             if (self._last_frame is not None
@@ -226,6 +233,7 @@ class StopLogic:
                     if now - sign.hold_since >= c.sign_hold_s:
                         self._served[sign.track_id] = (now, sign.last_seen)
                         self._sign = None
+                        self._driven_since_served = 0.0
             else:
                 sign.stopped_since = None
                 sign.hold_since = None
@@ -277,8 +285,10 @@ class StopLogic:
                   and stamp - last_seen >= c.sign_absent_s):
                 del self._served[track_id]
 
+        rearmed = (self._driven_since_served is None
+                   or self._driven_since_served >= c.sign_rearm_m)
         candidates = {k: d for k, d in signs.items()
-                      if d.forward_m <= c.detection_range_m and k not in self._served}
+                      if rearmed and d.forward_m <= c.detection_range_m and k not in self._served}
         for track_id in set(self._votes) | set(candidates):
             votes = self._votes.setdefault(track_id, deque(maxlen=c.sign_confirm_n))
             votes.append(track_id in candidates)

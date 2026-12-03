@@ -23,6 +23,7 @@ ros2 bag play ros_bags/track_run_1 --clock          # another terminal
 # 2. on the car (drivers up first: sensor_init + dbw_only from basic_launch)
 ros2 launch gem_lane_control lane_following.launch.py                    # classical detector, stops at stop signs
 ros2 launch gem_lane_control lane_following.launch.py speed:=2.0         # cruise speed (m/s), no file edits
+ros2 launch gem_lane_control lane_following.launch.py look_ahead:=5.0    # lookahead (m): longer turns in earlier, cuts corners
 ros2 launch gem_lane_control lane_following.launch.py stop_signs:=false  # lane following only
 ros2 launch gem_lane_control lane_following.launch.py detector:=enet     # SimpleENet
 # speed: with stop signs on (default) the car cruises at min(desired_speed 2.5, the stop logic's

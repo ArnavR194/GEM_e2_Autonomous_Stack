@@ -185,7 +185,13 @@ class PedestrianSignNode(Node):
                 # TODO: replace with the /lane/path corridor + person footprint
                 in_path = left_m is not None and abs(left_m) < self.half_width
                 # TODO: real relevance logic (sign governs our lane, people near the route)
-                relevant = True
+                # No distance (no valid depth in the box, or TF failed): report it as not relevant.
+                # gem_stop_logic treats a relevant object without forward_m as invalid input and
+                # goes to FAILSAFE (target 0), which held the car at signs cut off by the image edge
+                relevant = forward_m is not None
+                if not relevant:
+                    self.get_logger().warn(f"{track_id}: no depth/TF, ignored this frame",
+                                           throttle_duration_sec=2.0)
 
                 objects.append({
                     "kind": kind,

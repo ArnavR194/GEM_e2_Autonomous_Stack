@@ -100,14 +100,28 @@ class BehaviorTests(unittest.TestCase):
         decision = self.repeat(40, sign())
         self.assertEqual(decision.state, State.CRUISE)
         self.assertIsNone(decision.active_sign_id)
-        self.repeat(12)
+        self.repeat(70, speed=1.0)   # drive on (past sign_rearm_m), e.g. the next lap
         self.assertEqual(self.confirm_sign().active_sign_id, 's1')
 
     def test_different_sign_is_not_suppressed_by_previous_sign(self):
         self.confirm_sign()
         self.repeat(12, sign())
+        self.repeat(70, speed=1.0)   # drive on past sign_rearm_m
         decision = self.repeat(3, sign(track='s2'))
         self.assertEqual(decision.active_sign_id, 's2')
+
+    def test_same_sign_with_new_track_id_after_stop_does_not_stop_again(self):
+        # the tracker re-IDs the sign the car just stopped at: it must drive on, not stop again
+        self.confirm_sign()
+        self.assertIn(self.repeat(12, sign()).state, (State.RESUME, State.CRUISE))  # served
+        for _ in range(20):
+            decision = self.tick(sign(track='s1-new'), speed=0.2)
+            self.assertNotEqual(decision.state, State.STOPPING_SIGN)
+            self.assertIsNone(decision.active_sign_id)
+        self.assertGreater(decision.target_speed_mps, 0)
+        # once it has driven sign_rearm_m, a sign ahead counts again
+        self.repeat(60, speed=1.0)   # 0.4 + 6.0 m driven since the stop
+        self.assertEqual(self.repeat(3, sign(8.0, track='s3')).active_sign_id, 's3')
 
     def test_lost_sign_remains_latched_until_recovered(self):
         self.confirm_sign(8.0)

@@ -3,6 +3,7 @@ Camera lane following: lane detection -> /lane/path -> lane pure pursuit -> PACM
 
     ros2 launch gem_lane_control lane_following.launch.py                    # on the car, stops at stop signs
     ros2 launch gem_lane_control lane_following.launch.py speed:=1.8         # cruise at 1.8 m/s
+    ros2 launch gem_lane_control lane_following.launch.py look_ahead:=5.0    # turn in earlier
     ros2 launch gem_lane_control lane_following.launch.py stop_signs:=false  # lane following only
     ros2 launch gem_lane_control lane_following.launch.py dry_run:=true \\
         use_sim_time:=true                                                   # with `ros2 bag play --clock`
@@ -46,6 +47,10 @@ def _controller(context, config_path):
     speed = LaunchConfiguration('speed').perform(context).strip()
     if speed:
         overrides['desired_speed'] = float(speed)
+    # look_ahead:=X (m) overrides the pure pursuit lookahead from the yaml
+    look_ahead = LaunchConfiguration('look_ahead').perform(context).strip()
+    if look_ahead:
+        overrides['look_ahead'] = float(look_ahead)
     return [Node(
         package='gem_lane_control',
         executable='lane_pure_pursuit',
@@ -90,6 +95,8 @@ def generate_launch_description():
         DeclareLaunchArgument('stop_signs', default_value='true',
                               description='true: stop at stop signs (YOLO detector + gem_stop_logic); '
                                           'false: lane following only'),
+        DeclareLaunchArgument('look_ahead', default_value='',
+                              description="pure pursuit lookahead (m); '' = look_ahead from the yaml"),
         DeclareLaunchArgument('speed', default_value='',
                               description="cruise speed (m/s) for the controller and the stop logic; "
                                           "'' = desired_speed / cruise_speed_mps from the yamls"),
