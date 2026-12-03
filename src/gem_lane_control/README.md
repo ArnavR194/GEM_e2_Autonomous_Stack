@@ -21,9 +21,12 @@ ros2 bag play ros_bags/track_run_1 --clock          # another terminal
 # RViz: /lane/path, /lane_control/target_point (base_link); echo /lane_control/state
 
 # 2. on the car (drivers up first: sensor_init + dbw_only from basic_launch)
-ros2 launch gem_lane_control lane_following.launch.py                    # classical detector
+ros2 launch gem_lane_control lane_following.launch.py                    # classical detector, stops at stop signs
+ros2 launch gem_lane_control lane_following.launch.py speed:=2.0         # cruise speed (m/s), no file edits
+ros2 launch gem_lane_control lane_following.launch.py stop_signs:=false  # lane following only
 ros2 launch gem_lane_control lane_following.launch.py detector:=enet     # SimpleENet
-ros2 launch gem_lane_control lane_following.launch.py stop_signs:=true   # + stop at stop signs
+# speed: with stop signs on (default) the car cruises at min(desired_speed 2.5, the stop logic's
+# cruise_speed_mps 1.0) = 1.0 m/s unless speed:=X is given, which sets both
 # LB+RB on the joystick to enable PACMod (a short press is enough: the enable is re-sent until
 # /pacmod/enabled reports true, for up to enable_retry_s = 3 s, else an error says what to check).
 # Start-up is then the same every time (each step is
@@ -39,7 +42,7 @@ ros2 launch gem_lane_control lane_following.launch.py stop_signs:=true   # + sto
 PACMod commands; don't run it alongside this controller. `ros2 topic info /pacmod/accel_cmd`
 should list only `lane_pure_pursuit` as a publisher.
 
-### Stop signs (`stop_signs:=true`)
+### Stop signs (`stop_signs:=true`, the default)
 
 Also starts the YOLO detector (`gem_pedestrian_sign_detection`, `detect_people: false`, so stop
 signs only) and `gem_stop_logic`, and sets the controller's `speed_limit_topic` to

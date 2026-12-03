@@ -1,8 +1,9 @@
 """
 Camera lane following: lane detection -> /lane/path -> lane pure pursuit -> PACMod.
 
-    ros2 launch gem_lane_control lane_following.launch.py                    # on the car
-    ros2 launch gem_lane_control lane_following.launch.py stop_signs:=true   # + stop at stop signs
+    ros2 launch gem_lane_control lane_following.launch.py                    # on the car, stops at stop signs
+    ros2 launch gem_lane_control lane_following.launch.py speed:=1.8         # cruise at 1.8 m/s
+    ros2 launch gem_lane_control lane_following.launch.py stop_signs:=false  # lane following only
     ros2 launch gem_lane_control lane_following.launch.py dry_run:=true \\
         use_sim_time:=true                                                   # with `ros2 bag play --clock`
 
@@ -41,6 +42,10 @@ def _controller(context, config_path):
     }
     if stop_signs:
         overrides['speed_limit_topic'] = STOP_LOGIC_SPEED_TOPIC
+    # speed:=X (m/s) overrides desired_speed from the yaml without editing or rebuilding
+    speed = LaunchConfiguration('speed').perform(context).strip()
+    if speed:
+        overrides['desired_speed'] = float(speed)
     return [Node(
         package='gem_lane_control',
         executable='lane_pure_pursuit',
@@ -71,7 +76,9 @@ def generate_launch_description():
     )
     stop_logic = IncludeLaunchDescription(
         _launch_file('gem_stop_logic', 'stop_logic.launch.py'),
-        launch_arguments={'use_sim_time': use_sim_time}.items(),
+        # the stop logic caps the speed at its cruise speed: speed:=X sets both
+        launch_arguments={'use_sim_time': use_sim_time,
+                          'cruise_speed': LaunchConfiguration('speed')}.items(),
         condition=IfCondition(stop_signs),
     )
 
@@ -80,8 +87,12 @@ def generate_launch_description():
                               description='compute commands only, never command PACMod'),
         DeclareLaunchArgument('use_sim_time', default_value='false'),
         DeclareLaunchArgument('detector', default_value='classical', description='classical | enet'),
-        DeclareLaunchArgument('stop_signs', default_value='false',
-                              description='true: stop at stop signs (YOLO detector + gem_stop_logic)'),
+        DeclareLaunchArgument('stop_signs', default_value='true',
+                              description='true: stop at stop signs (YOLO detector + gem_stop_logic); '
+                                          'false: lane following only'),
+        DeclareLaunchArgument('speed', default_value='',
+                              description="cruise speed (m/s) for the controller and the stop logic; "
+                                          "'' = desired_speed / cruise_speed_mps from the yamls"),
         lane_detection,
         sign_detection,
         stop_logic,
