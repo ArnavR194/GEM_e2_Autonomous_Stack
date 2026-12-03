@@ -110,6 +110,11 @@ class LanePurePursuit(Node):
         self.declare_parameter('launch_accel', 0.3)
         self.declare_parameter('launch_rolling_speed', 0.08)   # any movement: start ramping
         self.declare_parameter('launch_ramp_rate', 0.5)        # throttle per second once rolling
+        # not moving at launch_accel: step the throttle up by launch_step every launch_step_s,
+        # up to launch_max_accel (0.3 alone left the car sitting on the e2, Dec 2026)
+        self.declare_parameter('launch_step', 0.05)
+        self.declare_parameter('launch_step_s', 1.0)
+        self.declare_parameter('launch_max_accel', 0.6)
         self.declare_parameter('launch_exit_fraction', 0.7)    # RUN at this fraction of the target
         self.declare_parameter('launch_start_speed', 0.10)     # below this the car counts as stopped
         # RUN: throttle = throttle_base + PID(speed error), changes limited to throttle_rate_limit/s
@@ -154,6 +159,10 @@ class LanePurePursuit(Node):
         self.enable_retry_s = p('enable_retry_s')
         self.launch_accel = p('launch_accel')
         self.launch_rolling_speed = p('launch_rolling_speed')
+        self.launch_step = p('launch_step')
+        self.launch_step_s = p('launch_step_s')
+        self.launch_max_accel = p('launch_max_accel')
+        self.launch_level = p('launch_accel')
         self.launch_ramp_rate = p('launch_ramp_rate')
         self.launch_exit_fraction = p('launch_exit_fraction')
         self.launch_start_speed = p('launch_start_speed')
@@ -618,15 +627,23 @@ class LanePurePursuit(Node):
                 t_in = 0.0
             if self.roll_time is None and self.speed >= self.launch_rolling_speed:
                 self.roll_time = now
-                self.get_logger().info(f"LAUNCH: rolling after {t_in:.1f} s")
+                self.launch_level = self.throttle_out
+                self.get_logger().info(f"LAUNCH: rolling after {t_in:.1f} s at throttle {self.launch_level:.2f}")
             if self.roll_time is None:
-                throttle = self.launch_accel        # the e2's static-friction value, held exactly
-                if t_in > 3.0:
+                # launch_accel first, then step up while the car still has not moved
+                steps = int(t_in / self.launch_step_s) if self.launch_step_s > 0.0 else 0
+                throttle = min(max(self.launch_accel, self.launch_max_accel),
+                               self.launch_accel + self.launch_step * steps)
+                if steps > 0:
                     self.get_logger().warn(
-                        f"LAUNCH: {t_in:.0f} s at throttle {throttle:.2f}, still {self.speed:.2f} m/s, "
-                        f"brake report {self.current_brake:.2f}", throttle_duration_sec=3.0)
+                        f"LAUNCH: not moving after {t_in:.0f} s, throttle now {throttle:.2f} "
+                        f"(speed {self.speed:.2f} m/s, brake report {self.current_brake:.2f}"
+                        + (": something is still braking" if self.current_brake > 0.15 else "") + ")",
+                        throttle_duration_sec=1.0)
             else:
-                throttle = min(self.max_accel, self.launch_accel + self.launch_ramp_rate * (now - self.roll_time))
+                # rolling: from the throttle that got it moving, ramp up to max_accel (never below it)
+                throttle = min(max(self.max_accel, self.launch_level),
+                               self.launch_level + self.launch_ramp_rate * (now - self.roll_time))
             self.throttle_out = throttle
             self.command(throttle, 0.0)
             exit_speed = max(self.launch_rolling_speed, self.launch_exit_fraction * target_speed)

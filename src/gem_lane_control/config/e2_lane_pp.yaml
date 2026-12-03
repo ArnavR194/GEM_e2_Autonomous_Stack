@@ -46,8 +46,9 @@ lane_pure_pursuit:
     #   READY: wait for lane path + stop-logic go-ahead + wheel within ready_steer_tolerance
     #          (at most ready_timeout_s for the wheel)
     #   RELEASE: brake off until the brake report < 0.15 (at most release_timeout_s)
-    #   LAUNCH: launch_accel until the car moves (the e2 starts on 0.3 but not 0.5), then
-    #           ramp at launch_ramp_rate up to max_accel until launch_exit_fraction x target
+    #   LAUNCH: launch_accel until the car moves, + launch_step every launch_step_s while it
+    #           does not (up to launch_max_accel; 0.3 alone did not move the car on the e2),
+    #           then ramp at launch_ramp_rate up to max_accel until launch_exit_fraction x target
     #   RUN: throttle = throttle_base + PID, at most throttle_rate_limit per second
     shift_brake: 0.8
     shift_fallback_s: 1.0
@@ -57,6 +58,9 @@ lane_pure_pursuit:
     launch_accel: 0.3
     launch_rolling_speed: 0.08
     launch_ramp_rate: 0.5
+    launch_step: 0.05
+    launch_step_s: 1.0
+    launch_max_accel: 0.6
     launch_exit_fraction: 0.7
     launch_start_speed: 0.10
     throttle_base: 0.3

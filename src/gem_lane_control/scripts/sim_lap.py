@@ -107,7 +107,7 @@ def load_cfg(pkg):
     return flat
 
 def run(pkg, overrides=None, seed=0, trigger_untouched=True, understeer=1.0, lat_bias=0.0,
-        noise=1.0, drop_rate=0.0, pull=None, rpt_sign=1.0, real_gaps=True, outlier_rate=0.01, empirical=True, enable_delay=0.0, gaps=((30.0, 0.8),), seconds=90.0, latency=0.12, verbose=False):
+        noise=1.0, drop_rate=0.0, pull=None, rpt_sign=1.0, real_gaps=True, outlier_rate=0.01, empirical=True, enable_delay=0.0, start_min=0.25, gaps=((30.0, 0.8),), seconds=90.0, latency=0.12, verbose=False):
     rng = np.random.default_rng(seed)
     cfg = load_cfg(pkg); cfg.update(overrides or {})
     Node.OVR = cfg
@@ -229,7 +229,8 @@ def run(pkg, overrides=None, seed=0, trigger_untouched=True, understeer=1.0, lat
             gear = 2
         if gear == 3 and brake_act < 0.1:
             if v < 0.05:
-                v += 0.3 * dt if 0.25 <= acc <= 0.45 else 0.0
+                # from rest only on start_min..start_min+0.2 (gem_gnss_control: 0.3 yes, 0.5 no)
+                v += 0.3 * dt if start_min <= acc <= start_min + 0.2 else 0.0
             else:
                 v += (2.0 * (acc - 0.25) - 0.15 * v) * dt
         v = max(0.0, v - 3.0 * brake_act * dt)
@@ -288,6 +289,7 @@ SCEN = {
     "noisy2x":        dict(noise=2.0, drop_rate=0.08, trigger_untouched=False),
     "latency0.25":    dict(latency=0.25, trigger_untouched=False),
     "slow_enable":    dict(enable_delay=0.4, trigger_untouched=False),
+    "needs0.45":      dict(start_min=0.45, trigger_untouched=False),
     "rpt_sign_flip":  dict(rpt_sign=-1.0, trigger_untouched=False, gaps=((30.0, 0.8), (50.0, 1.0))),
 }
 
