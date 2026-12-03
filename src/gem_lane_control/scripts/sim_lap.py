@@ -50,8 +50,8 @@ class Log:
     def warn(self, m, **kw): self.lines.append((round(T[0], 2), "W", m))
     error = warn
 class Pub:
-    def __init__(self, topic): self.topic = topic; self.last = None
-    def publish(self, m): self.last = m
+    def __init__(self, topic): self.topic = topic; self.last = None; self.n = 0
+    def publish(self, m): self.last = m; self.n += 1
 class Node:
     OVR = {}
     def __init__(self, name): self._p = {}; self._subs = {}; self._pubs = {}; self._log = Log()
@@ -107,7 +107,7 @@ def load_cfg(pkg):
     return flat
 
 def run(pkg, overrides=None, seed=0, trigger_untouched=True, understeer=1.0, lat_bias=0.0,
-        noise=1.0, drop_rate=0.0, pull=None, rpt_sign=1.0, real_gaps=True, outlier_rate=0.01, empirical=True, gaps=((30.0, 0.8),), seconds=90.0, latency=0.12, verbose=False):
+        noise=1.0, drop_rate=0.0, pull=None, rpt_sign=1.0, real_gaps=True, outlier_rate=0.01, empirical=True, enable_delay=0.0, gaps=((30.0, 0.8),), seconds=90.0, latency=0.12, verbose=False):
     rng = np.random.default_rng(seed)
     cfg = load_cfg(pkg); cfg.update(overrides or {})
     Node.OVR = cfg
@@ -140,6 +140,7 @@ def run(pkg, overrides=None, seed=0, trigger_untouched=True, understeer=1.0, lat
     # correlated detection error (offset, heading) - frame-to-frame jitter on top
     off_err, head_err = 0.0, 0.0
     trig = 0.5 if trigger_untouched else 0.0
+    g_n, en_since = 0, None
     while T[0] < seconds:
         t = T[0]
         bl = np.array([x + RAO * math.cos(h), y + RAO * math.sin(h)])
@@ -201,8 +202,16 @@ def run(pkg, overrides=None, seed=0, trigger_untouched=True, understeer=1.0, lat
                 trig = 0.0
             n._subs['/joystick/brake_value'](Msg(data=trig))
             n.control_loop()
-            g = n._pubs['/pacmod/global_cmd'].last
-            if g is not None: enabled = bool(g.enable)
+            gp = n._pubs['/pacmod/global_cmd']; g = gp.last
+            fresh, g_n = gp.n > g_n, gp.n
+            if g is not None and not g.enable and fresh:
+                enabled, en_since = False, None
+            elif g is not None and g.enable and fresh:
+                en_since = t if en_since is None else en_since
+                # PACMod enables only after the enable command kept arriving for enable_delay s
+                enabled = enabled or t - en_since >= enable_delay
+            elif not enabled:
+                en_since = None
         # ---- actuators
         bc = n._pubs['/pacmod/brake_cmd'].last; ac = n._pubs['/pacmod/accel_cmd'].last
         gc = n._pubs['/pacmod/shift_cmd'].last; sc = n._pubs['/pacmod/steering_cmd'].last
@@ -278,6 +287,7 @@ SCEN = {
     "bias+0.15m":     dict(lat_bias=0.15, trigger_untouched=False),
     "noisy2x":        dict(noise=2.0, drop_rate=0.08, trigger_untouched=False),
     "latency0.25":    dict(latency=0.25, trigger_untouched=False),
+    "slow_enable":    dict(enable_delay=0.4, trigger_untouched=False),
     "rpt_sign_flip":  dict(rpt_sign=-1.0, trigger_untouched=False, gaps=((30.0, 0.8), (50.0, 1.0))),
 }
 

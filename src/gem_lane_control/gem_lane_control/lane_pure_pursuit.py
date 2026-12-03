@@ -102,6 +102,9 @@ class LanePurePursuit(Node):
         self.declare_parameter('ready_steer_tolerance', 20.0)   # steering-wheel deg, report vs command
         self.declare_parameter('ready_timeout_s', 1.5)
         self.declare_parameter('release_timeout_s', 0.6)
+        # after LB+RB keep sending the PACMod enable until /pacmod/enabled reports true, for up to
+        # this long (s). Before, it was sent only while the buttons were held (~0.2 s for a press)
+        self.declare_parameter('enable_retry_s', 3.0)
         # launch: launch_accel until rolling (the e2 breaks static friction on a sustained 0.3 but
         # not 0.5, see gem_gnss_control/pure_pursuit.py), then ramp up
         self.declare_parameter('launch_accel', 0.3)
@@ -148,6 +151,7 @@ class LanePurePursuit(Node):
         self.ready_steer_tolerance = p('ready_steer_tolerance')
         self.ready_timeout = p('ready_timeout_s')
         self.release_timeout = p('release_timeout_s')
+        self.enable_retry_s = p('enable_retry_s')
         self.launch_accel = p('launch_accel')
         self.launch_rolling_speed = p('launch_rolling_speed')
         self.launch_ramp_rate = p('launch_ramp_rate')
@@ -211,6 +215,7 @@ class LanePurePursuit(Node):
         self.steer_rpt_time = None
         self.last_tick = None
         self.brake_touched = False
+        self.enable_requested = None   # when LB+RB asked PACMod to enable (until it reports enabled)
         self.still_since = None        # when the car (enabled) last started standing still
         self.pacmod_enable = False
         self.pacmod_override_active = False
@@ -427,8 +432,10 @@ class LanePurePursuit(Node):
             self.accel_pub.publish(self.accel_cmd)
             self.turn_cmd.command = 3
             self.turn_pub.publish(self.turn_cmd)
-            self.set_phase("ENGAGE", "LB+RB")
-            self.get_logger().warn('Joystick enabled, Pacmod enabled')
+            if self.enable_requested is None:
+                self.enable_requested = now
+                self.set_phase("ENGAGE", "LB+RB")
+                self.get_logger().warn('LB+RB: enabling PACMod (waiting for /pacmod/enabled)')
 
         elif joy_enable == 0 and self.pacmod_enable:
             # joystick disable when vehicle enabled
@@ -442,15 +449,36 @@ class LanePurePursuit(Node):
             self.get_logger().warn('Joystick Disabled, Pacmod disabled')
 
         elif joy_enable != 0 and self.pacmod_enable:
+            if self.enable_requested is not None:
+                self.get_logger().info(f"PACMod enabled {now - self.enable_requested:.1f} s after LB+RB")
+                self.enable_requested = None
             self.drive(state, target_speed, dt)
             self.steer_pub.publish(self.steer_cmd)
             self.global_cmd.enable = True
             self.global_pub.publish(self.global_cmd)
             self.explain_standstill(now, state, target_speed)
+        elif joy_enable == 2 and self.enable_requested is not None and not self.pacmod_enable:
+            # buttons released, PACMod not enabled yet: keep asking, for at most enable_retry_s
+            waited = now - self.enable_requested
+            if waited <= self.enable_retry_s:
+                self.global_cmd.enable = True
+                self.global_cmd.clear_override = True
+                self.global_pub.publish(self.global_cmd)
+                self.phase_reason = f"waiting for /pacmod/enabled ({waited:.1f} s)"
+            else:
+                self.enable_requested = None
+                self.set_phase("IDLE", "PACMod did not enable")
+                self.get_logger().error(
+                    f"PACMod did not report enabled within {self.enable_retry_s:.0f} s of LB+RB "
+                    f"(override active: {self.pacmod_override_active}). Check: dbw_only is running and "
+                    "`ros2 topic echo /pacmod/enabled` updates; e-stop released; nobody on the wheel or "
+                    "pedals; then press LB+RB again")
         else:
             self.still_since = None
+            if joy_enable == 0 or self.pacmod_enable:
+                self.enable_requested = None
             if self.phase != "IDLE" and not self.pacmod_enable:
-                self.set_phase("IDLE", "PACMod disabled")
+                self.set_phase("IDLE", "PACMod disabled" if joy_enable != 0 else "LB")
         self.phase_pub.publish(String(data=self.phase))
 
     def explain_standstill(self, now, state, target_speed):

@@ -24,7 +24,9 @@ ros2 bag play ros_bags/track_run_1 --clock          # another terminal
 ros2 launch gem_lane_control lane_following.launch.py                    # classical detector
 ros2 launch gem_lane_control lane_following.launch.py detector:=enet     # SimpleENet
 ros2 launch gem_lane_control lane_following.launch.py stop_signs:=true   # + stop at stop signs
-# LB+RB on the joystick to enable PACMod. Start-up is then the same every time (each step is
+# LB+RB on the joystick to enable PACMod (a short press is enough: the enable is re-sent until
+# /pacmod/enabled reports true, for up to enable_retry_s = 3 s, else an error says what to check).
+# Start-up is then the same every time (each step is
 # logged as "phase A -> B after N s (why)" and published on /lane_control/phase):
 #   ENGAGE (0.8 brake, shift to FORWARD) -> READY (lane path, stop-logic go-ahead, wheel on
 #   target) -> RELEASE (brake off) -> LAUNCH (0.3 until the car moves, then +0.5/s up to 0.5)
