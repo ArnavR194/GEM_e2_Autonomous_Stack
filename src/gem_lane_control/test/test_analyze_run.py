@@ -27,6 +27,7 @@ def synthetic_run():
         "speed": sig(speed), "steer_cmd": sig(cmd), "steer_rpt": sig(rpt), "enabled": sig(enabled),
         "override": sig(np.zeros_like(t)), "xte": sig(xte), "heading": sig(head), "curvature": sig(curv),
         "target_speed": sig(np.full_like(t, 1.5)), "lc_state": sig(["track"] * len(t)),
+        "phase": sig(np.where(t < 5.0, "IDLE", np.where(t < 5.5, "ENGAGE", np.where(t < 6.0, "LAUNCH", "RUN")))),
         "throttle": empty, "brake_cmd": empty, "brake_rpt": empty, "gear": empty, "steer_gain": empty,
         "lane_status": (frames, status), "behavior": empty, "gnss": empty,
         "path": paths, "frames": frames,
@@ -39,6 +40,8 @@ def test_compute_known_values():
     assert abs(lat["xte_camera_m"]["rms"] - 0.1) < 1e-6
     assert abs(lat["heading_err_deg"]["rms"] - 2.0) < 1e-3
     assert abs(lat["actuator"]["lag_s"] - 0.2) <= 0.05
+    ph = S["longitudinal"]["startup_phases_s"][0]
+    assert abs(ph["ENGAGE"] - 0.5) < 0.02 and abs(ph["LAUNCH"] - 0.5) < 0.02
     assert S["longitudinal"]["startup_s"] and abs(S["longitudinal"]["startup_s"][0] - 1.3) < 0.15
     gaps = S["perception"]["lane_gaps"]
     assert gaps["count"] == 1 and abs(gaps["longest_m"] - 1.5) < 0.1      # 1 s at 1.5 m/s

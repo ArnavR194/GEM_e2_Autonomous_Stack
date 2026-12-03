@@ -24,9 +24,11 @@ ros2 bag play ros_bags/track_run_1 --clock          # another terminal
 ros2 launch gem_lane_control lane_following.launch.py                    # classical detector
 ros2 launch gem_lane_control lane_following.launch.py detector:=enet     # SimpleENet
 ros2 launch gem_lane_control lane_following.launch.py stop_signs:=true   # + stop at stop signs
-# LB+RB on the joystick to enable PACMod. The controller then holds 0.8 brake, shifts to
-# FORWARD by itself (PACMod needs > 50% brake to shift; at most ~1.5 s), releases the brake and
-# launches at a fixed 0.3 throttle until 0.5 m/s, then hands over to the speed PID.
+# LB+RB on the joystick to enable PACMod. Start-up is then the same every time (each step is
+# logged as "phase A -> B after N s (why)" and published on /lane_control/phase):
+#   ENGAGE (0.8 brake, shift to FORWARD) -> READY (lane path, stop-logic go-ahead, wheel on
+#   target) -> RELEASE (brake off) -> LAUNCH (0.3 until the car moves, then +0.5/s up to 0.5)
+#   -> RUN (speed control)
 # LB to disengage; grabbing the wheel or pedals also disengages.
 # Enabled but not moving for > 3 s: the controller logs why ("Not moving for N s: ...").
 ```
@@ -50,15 +52,20 @@ signs only) and `gem_stop_logic`, and sets the controller's `speed_limit_topic` 
   then it ramps back up. Watch `ros2 topic echo /behavior/status` and `/lane_control/state`
   (`stop_speed_limit` = stopped by the stop logic).
 
-Parameters are in `config/e2_lane_pp.yaml`. `desired_speed` starts at **1.5 m/s** for first
-tests.
+Parameters are in `config/e2_lane_pp.yaml`. `desired_speed` is **2.5 m/s** on the straights; the
+loops are limited to about 2.2 m/s by `max_lat_accel` (1.0). Values were chosen with
+`scripts/sim_lap.py` (see *Lap simulation* below); lower `desired_speed` for first tests if needed.
 
 ## What it does each tick (20 Hz)
 
 1. **Lane memory** (`PathMemory`): the last `/lane/path` is kept and, every tick, moved through the
-   car's own motion since it arrived (reported speed and front-wheel angle from
-   `/pacmod/steering_rpt`, or the steering command if there is no report; kinematic bicycle model).
-   - path ≤ 0.3 s old: **track**
+   car's own motion since it arrived (reported speed and the *commanded* front-wheel angle;
+   kinematic bicycle model). The steering report is not used here: its sign is unverified on the
+   e2, and flipped it turned the remembered path the wrong way through every lane gap (2.5 m off
+   the lane in the lap sim).
+   - path arrived ≤ 0.3 s ago: **track**. Measured from arrival, not the image stamp: with
+     0.1-0.25 s camera latency the image age crossed 0.3 s every other frame, flipping to coast
+     (0.8 m/s) and back, which kept the car slow and made it stop repeatedly in the sim.
    - older: **coast**. Follow the remembered path at `hold_speed` (0.8 m/s) for up to
      `coast_distance` (5 m) of driving. The budget is distance, not time, so a car that is stopped
      or creeping while the lane is missing does not use it up, and on a curve the path keeps
@@ -69,11 +76,12 @@ tests.
    curves: a stopped car keeps seeing the same view, so the lane never came back. On
    `track_run_1` every lane gap was bridged within 1.6-3.5 m of driving.
 2. **Steering:** shift the waypoints to the rear axle (+0.87 m). Lookahead is
-   `ld = 5 m + 2·max(0, v − 2.5)`. The target point is interpolated where the path crosses the
+   `ld = 4 m + 2·max(0, v − 2.5)`. The target point is interpolated where the path crosses the
    lookahead circle. Then `κ = 2 sin α / ld`, `δ = atan(L κ)`, mapped to a steering-wheel angle with
    `front2steer` and clamped to ±35° at the wheels. All of this is the same maths as
    `gem_gnss_control`.
-   **Curve steering gain:** in a steady turn the front-wheel angle is multiplied by a gain that is
+   **Curve steering gain (off, `steer_gain_rate: 0.0`):** in the lap sim calibrated on e2_run2 it
+   made the rms offset worse in 6 of 6 configurations. When on, in a steady turn the front-wheel angle is multiplied by a gain that is
    learned from how far the car sits from the path (`SteerGainAdapter`, `/lane_control/steer_gain`,
    `/lane_control/cross_track`). Pure pursuit has no integral action, so a car that turns less
    than commanded settles outside the curve: in a closed-loop simulation of the ~5 m loops, 0.4 m
@@ -83,16 +91,22 @@ tests.
    camera can't see the first 3 m and entering a loop the cross-track estimate is off by up to
    1 m. It cannot correct a centreline that lane detection places wrongly.
 
-   **Lookahead:** 5 m from the rear axle (more only above 2.5 m/s). A longer lookahead does not
+   **Lookahead:** 4 m from the rear axle (more only above 2.5 m/s); in the lap sim rms offset
+   0.12 m vs 0.17-0.24 m at 5 m. A longer lookahead does not
    fix outward drift: it cuts the corner in transitions and makes the drift worse (offset grows
    with lookahead squared). Anything under ~3.9 m behaves the same, because the camera path starts
    3 m ahead of `base_link`.
 3. **Target speed:** `min(desired_speed, √(a_lat_max / |κ|), hold speed, external limit)`. It
    slows for the loops and brakes gently if the car is more than 0.3 m/s over.
-4. **Speed PID and Butterworth filter:** unchanged from `gem_gnss_control`. **Launch:** from a
-   standstill the throttle is held at `launch_accel` (0.3, the e2's calibrated value) with the
-   brake released until `launch_exit_speed` (0.5 m/s). The GNSS kick-start fell back to the PID
-   after 1 s, and the e2 does not move on the PID's sustained 0.5.
+4. **Speed control:** `throttle_base` (0.3) plus a PID on the speed error (kp 0.4, ki 0.15,
+   kd 0.05, integral clamped to +-0.225 throttle), at most 0.8 throttle per second up, Butterworth
+   speed filter from `gem_gnss_control`. The GNSS controller's P-only PID (kp 0.6) runs its car at
+   2.6 m/s; at our 0.8-1.5 m/s targets it asked for under 0.3 throttle once within 0.5 m/s, less
+   than the e2 needs to keep rolling, so the car crawled or stalled after the launch.
+   **Launch:** `launch_accel` (0.3, the e2's calibrated value: it starts on a sustained 0.3 but
+   not 0.5) until the car moves, then the throttle ramps at 0.5/s up to `max_accel` until 70% of
+   the target speed, then hands over to the PID without a jump. A stall in RUN (under 0.1 m/s for
+   1 s) goes back to LAUNCH.
 5. **Steering smoothing:** the steering-wheel target is low-pass filtered (`steer_filter_tau`,
    0.15 s). Below 0.2 m/s, changes smaller than 30 steering-wheel degrees (~1.4° at the wheels)
    are not sent, so the wheels don't hunt on lane-path noise before the car moves. Most of the
@@ -122,7 +136,8 @@ ros2 bag record -s mcap -o run_N \
   /zed/zed_node/rgb/camera_info /tf /tf_static \
   /pacmod/vehicle_speed_rpt /pacmod/steering_rpt /pacmod/steering_cmd /pacmod/accel_cmd \
   /pacmod/brake_cmd /pacmod/brake_rpt /pacmod/shift_rpt /pacmod/global_rpt /pacmod/enabled \
-  /joystick/brake_value /lane/path /lane/status /lane_control/state /lane_control/target_speed \
+  /joystick/brake_value /lane/path /lane/status /lane_control/state /lane_control/phase \
+  /lane_control/target_speed \
   /lane_control/cross_track /lane_control/heading_error /lane_control/curvature \
   /lane_control/steer_gain /behavior/status /perception/obstacles /navsatfix /insnavgeod
 # add /zed/zed_node/rgb/image_rect_color for replays / ENet training (~1.7 GB per minute)
@@ -141,7 +156,7 @@ charts across runs (for example `main`'s tracker vs the arc model, classical vs 
 | perception | path availability, tracker mode (both / one line / lost), lane width, frame-to-frame path jump 5 m ahead, lane-loss gaps in metres driven, camera-to-path latency, detector time | `/lane/path`, `/lane/status` |
 | lateral | cross-track and heading error (RMS, mean, 95th pct, max), per section (straight / curve by path curvature, plus `--sections` windows) | `/lane_control/cross_track`, `heading_error`, `curvature` |
 | lateral effort | front-wheel angle RMS, steering-wheel rate RMS / 95th pct, steering travel per metre, wiggle (RMS deviation from a 1 s average), reversals per second, actuator lag and error, lateral acceleration | `/pacmod/steering_cmd`, `steering_rpt`, speed |
-| longitudinal | speed error RMS, mean speed, startup time (LB+RB to moving) | `target_speed`, speed, `/pacmod/enabled` |
+| longitudinal | speed error RMS, mean speed, startup time (LB+RB to moving) and time in each start-up phase | `target_speed`, speed, `/pacmod/enabled`, `/lane_control/phase` |
 | system | autonomous distance and share, takeovers (override, LB while moving) per km, lane-control states, stop-logic states and stop count | `/pacmod/*`, `/lane_control/state`, `/behavior/status` |
 
 Control statistics only count autonomous driving: PACMod enabled, no override, faster than 0.3 m/s.
@@ -193,12 +208,34 @@ Measured with the old 0.5 s hold (now **coast**; with coasting, `main`'s detecto
 Steering is in steering-wheel degrees; 48° is about 2° at the front wheels. ENet's steering is
 smoother, but it stops more often.
 
+## Lap simulation
+
+`scripts/sim_lap.py` runs the real `lane_pure_pursuit` node (ROS mocked, no ROS needed) around a
+course with a 5 m loop, against a camera model calibrated on `e2_run2` (real path lengths, lane-gap
+rate and lengths, outlier jumps; `scripts/sim_data/`) and PACMod / e2 models, in seven scenarios
+(untouched trigger, operator brake pull, 15% understeer, 0.15 m camera offset, 2x noise, 0.25 s
+latency, flipped steering report).
+
+```bash
+python3 scripts/sim_lap.py . --trials 3                       # this config
+python3 scripts/sim_lap.py . --set desired_speed=2.0 look_ahead=5.0
+git archive <commit> src/gem_lane_control | tar -x -C /tmp/old && python3 scripts/sim_lap.py /tmp/old/src/gem_lane_control
+```
+
+Results, 3 seeds per scenario (lap = time to finish the ~100 m course):
+
+| version | moving after LB+RB | finished | lap | mean speed | rms / max offset |
+|---|---|---|---|---|---|
+| `arnav_lane_detec` (0bc092f) | never unless the brake trigger is pulled (6.8 s with a pull at 4 s) | 3/21 | 132 s | 0.88 m/s | 0.24 / 0.59 m |
+| `arc_lane_control` (fe53c30) | 5.3 s | 21/21 | 115-132 s | 0.87 m/s | 0.27-0.34 / 0.85 m |
+| this branch | 3.2 s | 21/21 | 50-54 s | 2.0 m/s | 0.07-0.28 / 0.58 m |
+
 ## Not yet verified
 
 - **Not built with colcon or run under ROS 2:** there was no ROS on the dev machine. Check on the
   car's computer first, in dry run.
-- **No closed-loop testing:** no simulator run and no on-car run. Gains are the GNSS controller's.
-  Look-ahead and lateral-acceleration limits are starting values.
+- **Closed-loop testing is simulation only** (`scripts/sim_lap.py`, below). Its longitudinal e2
+  model is a guess; trust the comparisons, not the absolute numbers.
 - **Steering jumps on re-acquire:** when the lane comes back after being lost, the commanded
   steering can jump by hundreds of degrees at the wheel. PACMod's `angular_velocity_limit`
   (4 rad/s) spreads that over about 2 s, and by then the car is normally stopped.

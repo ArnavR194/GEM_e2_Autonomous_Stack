@@ -58,6 +58,7 @@ TOPICS = {
     "/pacmod/enabled": lambda m: float(m.data),
     "/pacmod/global_rpt": lambda m: float(m.override_active),
     "/lane_control/state": lambda m: m.data,
+    "/lane_control/phase": lambda m: m.data,
     "/lane_control/target_speed": lambda m: m.data,
     "/lane_control/cross_track": lambda m: m.data,
     "/lane_control/heading_error": lambda m: m.data,
@@ -72,7 +73,7 @@ SHORT = {
     "/pacmod/steering_rpt": "steer_rpt", "/pacmod/accel_cmd": "throttle",
     "/pacmod/brake_cmd": "brake_cmd", "/pacmod/brake_rpt": "brake_rpt", "/pacmod/shift_rpt": "gear",
     "/pacmod/enabled": "enabled", "/pacmod/global_rpt": "override",
-    "/lane_control/state": "lc_state", "/lane_control/target_speed": "target_speed",
+    "/lane_control/state": "lc_state", "/lane_control/phase": "phase", "/lane_control/target_speed": "target_speed",
     "/lane_control/cross_track": "xte", "/lane_control/heading_error": "heading",
     "/lane_control/curvature": "curvature", "/lane_control/steer_gain": "steer_gain",
     "/lane/status": "lane_status", "/behavior/status": "behavior", "/navsatfix": "gnss",
@@ -335,6 +336,7 @@ def compute(signals, reference=None, sections=(), coast_distance=5.0):
     T["xte_m"], T["heading_err_deg"] = xte, head
     T["target_speed"] = sample(signals["target_speed"], grid)
     T["lc_state"] = sample(signals["lc_state"], grid, numeric=False)
+    T["phase"] = sample(signals["phase"], grid, max_age=1.0, numeric=False)
 
     def lateral(mask):
         out = {}
@@ -418,6 +420,24 @@ def compute(signals, reference=None, sections=(), coast_distance=5.0):
             j = np.where((np.nan_to_num(speed[i:]) > MOVING) & enabled[i:])[0]
             starts.append(r(j[0] / RATE, 2) if len(j) else None)
         L["startup_s"] = starts
+        # time in each start-up phase (ENGAGE, READY, RELEASE, LAUNCH) before the first RUN
+        pt, pv = signals["phase"]
+        if len(pv):
+            runs, cur, seq = [], None, []
+            for t_, ph in zip(pt, pv):
+                if ph != cur:
+                    seq.append([ph, t_])
+                    cur = ph
+            for k, (ph, ts) in enumerate(seq):
+                if ph == "ENGAGE":
+                    d = {}
+                    for ph2, ts2 in seq[k:]:
+                        if ph2 in ("RUN", "IDLE") and d:
+                            break
+                        nxt = next((x[1] for x in seq if x[1] > ts2), pt[-1])
+                        d[ph2] = r(d.get(ph2, 0.0) + nxt - ts2, 2)
+                    runs.append(d)
+            L["startup_phases_s"] = runs
         S["longitudinal"] = L
 
         Y = {}
@@ -447,13 +467,14 @@ def write_outputs(S, T, out, label):
     S["label"] = label
     with open(os.path.join(out, "summary.json"), "w") as f:
         json.dump(S, f, indent=2)
-    cols = [k for k in T if k != "lc_state"] + (["lc_state"] if "lc_state" in T else [])
+    text = ("lc_state", "phase")
+    cols = [k for k in T if k not in text] + [k for k in text if k in T]
     with open(os.path.join(out, "timeline.csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(cols)
         for i in range(len(T["t"])):
             w.writerow(["" if (isinstance(T[c][i], float) and math.isnan(T[c][i])) or T[c][i] is None
-                        else (round(float(T[c][i]), 4) if c != "lc_state" else T[c][i]) for c in cols])
+                        else (round(float(T[c][i]), 4) if c not in text else T[c][i]) for c in cols])
     with open(os.path.join(out, "summary.md"), "w") as f:
         f.write(f"# Run statistics: {label}\n\n")
         for sec, body in S.items():
