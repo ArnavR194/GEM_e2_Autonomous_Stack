@@ -7,6 +7,9 @@ ROS 2 lane detection node (adapted from MP1 lane_detect.py).
 Subscribes:  image_topic (sensor_msgs/Image, default /zed/zed_node/rgb/image_rect_color)
 Publishes:   /lane/path        nav_msgs/Path    waypoints (x fwd, y left) in base_link, z = 0
              /lane/debug_image sensor_msgs/Image camera overlay | BEV (only if publish_debug)
+             /lane/status      std_msgs/String  JSON per frame: image stamp, tracker mode
+                                                (both/left/right/lost), lane width, whether a
+                                                path was published, processing time (ms)
 
 Nothing is published on /lane/path when the lane is lost; the controller's watchdog decides
 what to do when the path goes stale.
@@ -16,6 +19,7 @@ rear axle, so it must add rear_axle_offset (0.87 m on the e2) to x.
 """
 import json
 import os
+import time
 
 import cv2
 import numpy as np
@@ -24,6 +28,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image
+from std_msgs.msg import String
 from nav_msgs.msg import Path
 from geometry_msgs.msg import PoseStamped
 from cv_bridge import CvBridge
@@ -32,7 +37,6 @@ from ament_index_python.packages import get_package_share_directory
 from .classical import detect_lane_pixels
 from .lane_estimator import LaneEstimator
 from .line_fit import final_viz, bev_viz
-from .arc_tracker import arc_points
 
 
 class LaneDetectionNode(Node):
@@ -53,6 +57,11 @@ class LaneDetectionNode(Node):
         self.declare_parameter("waypoint_spacing", 0.5)
         self.declare_parameter("min_ahead", 3.0)
         self.declare_parameter("max_ahead", 10.0)
+        # arc lane model (see lane_estimator.py)
+        self.declare_parameter("fit_range", 8.0)       # only paint up to this far ahead is fitted
+        self.declare_parameter("min_radius", 2.5)      # tighter arcs are rejected
+        self.declare_parameter("search_band", 0.4)     # m around last frame's line
+        self.declare_parameter("extrapolate", 1.5)     # m of path beyond the farthest paint seen
         self.declare_parameter("publish_debug", True)
 
         p = lambda name: self.get_parameter(name).value  # noqa: E731
@@ -68,6 +77,10 @@ class LaneDetectionNode(Node):
             spacing=p("waypoint_spacing"),
             min_ahead=p("min_ahead"),
             max_ahead=p("max_ahead"),
+            fit_range=p("fit_range"),
+            min_radius=p("min_radius"),
+            band=p("search_band"),
+            extrapolate=p("extrapolate"),
         )
 
         self._detector = p("detector")
@@ -90,12 +103,15 @@ class LaneDetectionNode(Node):
 
         self._path_pub = self.create_publisher(Path, "/lane/path", 10)
         self._debug_pub = self.create_publisher(Image, "/lane/debug_image", 1)
+        # per-frame tracker status for run analysis (scripts/analyze_run.py), JSON in a String
+        self._status_pub = self.create_publisher(String, "/lane/status", 10)
         self.create_subscription(Image, p("image_topic"), self._on_image, qos_profile_sensor_data)
 
         self._last_mode = None
         self.get_logger().info(f"lane detection ({self._detector}) on {p('image_topic')}")
 
     def _on_image(self, msg):
+        t0 = time.monotonic()
         image = self._bridge.imgmsg_to_cv2(msg, "bgr8")
         mask = self._segment(image)
         out = self._est.update(mask)
@@ -106,6 +122,11 @@ class LaneDetectionNode(Node):
 
         if out["waypoints"] is not None:
             self._path_pub.publish(self._to_path(out["waypoints"], msg.header.stamp))
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        self._status_pub.publish(String(data=json.dumps({
+            "stamp": stamp, "mode": out["mode"], "lane_width": float(out["lane_width"]),
+            "path": out["waypoints"] is not None,
+            "detector_ms": round(1000.0 * (time.monotonic() - t0), 1)})))
 
         if self._publish_debug and self._debug_pub.get_subscription_count() > 0:
             self._debug_pub.publish(self._debug_image(image, out, msg.header))
@@ -139,20 +160,6 @@ class LaneDetectionNode(Node):
             for x, y in out["waypoints"]:
                 col = int(est.bev_w / 2 - y / est.Sx)
                 cv2.circle(bev, (col, int(est.m_to_row(x))), 4, (0, 255, 0), -1)
-
-        arc = out.get("arc")
-        if arc is not None:
-            s = np.arange(0.0, arc["s_end"], 0.1)
-            c = arc_points(arc["params"], est.near, s)
-            th = arc["params"][1] + arc["params"][2] * s
-            n = np.stack((-np.sin(th), np.cos(th)), axis=1)          # left normal
-            for sign, color in ((1, (255, 120, 120)), (-1, (120, 120, 255))):
-                q = c + sign * 0.5 * out["lane_width"] * n
-                cols = (est.bev_w / 2 - q[:, 1] / est.Sx).astype(int)
-                rows = est.m_to_row(q[:, 0]).astype(int)
-                for r_, c_ in zip(rows, cols):
-                    cv2.circle(bev, (int(c_), int(r_)), 1, color, -1)
-
         bev = cv2.resize(bev, (int(bev.shape[1] * image.shape[0] / bev.shape[0]), image.shape[0]))
         panel = np.hstack((cam, bev))
         cv2.putText(panel, f"{out['mode']}  w={out['lane_width']:.2f} m", (10, 25),

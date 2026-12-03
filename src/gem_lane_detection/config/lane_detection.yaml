@@ -18,4 +18,9 @@ lane_detection:
     # BEV starts 3 m ahead of base_footprint (ground closer than ~2.8 m is not visible)
     min_ahead: 3.0
     max_ahead: 10.0
+    # arc lane model: lines are circles/straights in metres, so the ~5 m radius loops work
+    fit_range: 8.0      # fit only paint up to 8 m ahead (straight->loop transitions, far clutter)
+    min_radius: 2.5     # track_run_1 loops: inner line ~3.5 m, outer ~7 m
+    search_band: 0.4
+    extrapolate: 1.5
     publish_debug: true

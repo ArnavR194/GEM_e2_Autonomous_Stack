@@ -289,6 +289,15 @@ class BehaviorTests(unittest.TestCase):
                 self.assertEqual(decision.state, State.FAILSAFE)
                 self.assertTrue(decision.hold_brake)
 
+    def test_lane_gap_shorter_than_lane_timeout_is_not_a_fault(self):
+        self.config = replace(self.config, lane_timeout_s=6.0)
+        self.fsm = StopLogic(self.config)
+        self.repeat(5)
+        decision = self.tick(lane_stamp=self.time + 0.1 - 3.0)  # lane path 3 s old
+        self.assertNotEqual(decision.state, State.FAILSAFE)
+        decision = self.tick(lane_stamp=self.time + 0.1 - 7.0)  # 7 s: the detector is dead
+        self.assertEqual(decision.state, State.FAILSAFE)
+
     def test_fault_preserves_pedestrian_obligation(self):
         self.tick(person())
         self.assertEqual(self.tick(lane_stamp=None).state, State.FAILSAFE)

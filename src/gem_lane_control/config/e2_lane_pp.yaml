@@ -6,30 +6,72 @@ lane_pure_pursuit:
     # e2 geometry: wheelbase from e2_pp.yaml; base_link is midway between the axles
     wheelbase: 1.75
     rear_axle_offset: 0.87
-    look_ahead: 5.0
-    # LOW for first tests. Raise only after the car holds the lane at this speed.
-    desired_speed: 1.5
+    # 4.0: the shortest useful value (3 m camera blind zone + 0.87 m to the rear axle); lap sims
+    # calibrated on e2_run2 (sim_lap.py): rms offset 0.12 vs 0.17-0.24 m with 5.0
+    look_ahead: 4.0
+    # the loops are limited by max_lat_accel anyway (5 m radius -> 2.2 m/s), so this sets the
+    # straights. Previously 1.5, which the P-only PID never actually reached (~0.9 m/s on the car)
+    desired_speed: 2.5
     max_speed: 3.0
     max_lat_accel: 1.0
-    hold_speed: 0.8
+    hold_speed: 0.8       # m/s while coasting on the remembered path
     max_accel: 0.5
-    # lane-loss watchdog (CONTEXT: hold last path ~0.5 s and slow, then stop)
+    # lane loss: a path older than path_fresh_timeout counts as lost. The car keeps following the
+    # last path, moved with its own motion (speed + steering), at hold_speed for up to
+    # coast_distance metres of driving, then brakes. track_run_1 gaps were all < 3.5 m; with the arc
+    # lane model e2_run2 (new track) has gaps of 4.2-4.5 m driving into low sun.
     path_fresh_timeout: 0.3
-    path_hold_timeout: 0.5
+    coast_distance: 5.0
+    # at a standstill (< standstill_speed m/s) steering changes smaller than this many
+    # steering-wheel degrees (~1.4 deg at the wheels) are not sent, so the wheels do not hunt
+    # on lane noise before the car moves
+    standstill_steer_deadband: 30.0
+    # low-pass on the steering wheel command (s). On e2_run2 0.15 s halves the largest
+    # frame-to-frame jumps from lane noise; it adds ~0.15 s of lag. 0 = off
+    steer_filter_tau: 0.15
+    # curve steering gain, learned in steady turns from the car's offset to the path. OFF: in lap
+    # sims calibrated on e2_run2 it made the rms offset worse in 6 of 6 configurations, and a
+    # camera offset makes it drift. 0.15 turns it on; watch /lane_control/steer_gain
+    steer_gain_rate: 0.0
+    steer_gain_min: 0.8
+    steer_gain_max: 1.5
     # '' until the stop-sign / pedestrian logic publishes a Float32 speed limit
     speed_limit_topic: ''
     speed_limit_timeout: 0.5
     max_stop_brake: 0.7
     stop_ramp_duration: 1.5
     hold_brake: 0.6
-    kick_start_accel: 0.3
-    kick_start_duration: 1.0
-    kick_start_speed_threshold: 0.10
+    # start-up after LB+RB, the same every time (phases logged and on /lane_control/phase):
+    #   ENGAGE: hold shift_brake, shift when /pacmod/brake_rpt > 0.5 or after shift_fallback_s
+    #   READY: wait for lane path + stop-logic go-ahead + wheel within ready_steer_tolerance
+    #          (at most ready_timeout_s for the wheel)
+    #   RELEASE: brake off until the brake report < 0.15 (at most release_timeout_s)
+    #   LAUNCH: launch_accel until the car moves, + launch_step every launch_step_s while it
+    #           does not (up to launch_max_accel; 0.3 alone did not move the car on the e2),
+    #           then ramp at launch_ramp_rate up to max_accel until launch_exit_fraction x target
+    #   RUN: throttle = throttle_base + PID, at most throttle_rate_limit per second
+    shift_brake: 0.8
+    shift_fallback_s: 1.0
+    ready_steer_tolerance: 20.0
+    ready_timeout_s: 1.5
+    release_timeout_s: 0.6
+    launch_accel: 0.3
+    launch_rolling_speed: 0.08
+    launch_ramp_rate: 0.5
+    launch_step: 0.05
+    launch_step_s: 1.0
+    launch_max_accel: 0.6
+    launch_exit_fraction: 0.7
+    launch_start_speed: 0.10
+    throttle_base: 0.3
+    throttle_rate_limit: 0.8
+    # speed PID on top of throttle_base. The GNSS controller's P-only kp 0.6 asked for < 0.3
+    # throttle within 0.5 m/s of our 0.8-1.5 m/s targets and the e2 stalled
     pid:
-      kp: 0.6
-      ki: 0.0
-      kd: 0.1
-      wg: 10.0
+      kp: 0.4
+      ki: 0.15
+      kd: 0.05
+      wg: 1.5
     filter:
       cutoff: 1.2
       fs: 30.0

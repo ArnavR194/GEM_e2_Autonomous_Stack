@@ -47,6 +47,10 @@ class Config:
     ped_exit_confirm_s: float = 0.3
     corridor_clear_s: float = 0.7
     input_timeout_s: float = 0.5
+    # /lane/path may be older than input_timeout_s: when the lane is briefly lost the lane
+    # controller keeps following the remembered path for a few metres (gem_lane_control
+    # coast_distance) and stops by itself after that, so a short lane gap is not a fault here
+    lane_timeout_s: float = 0.5
     future_tolerance_s: float = 0.05
 
     def __post_init__(self):
@@ -159,11 +163,12 @@ class StopLogic:
             dt = 0.0
         if frame is None:
             return self._fault('no detection frame')
-        for name, stamp in [('detections', frame.stamp), ('speed', speed_stamp),
-                            ('lane path', lane_stamp)]:
+        for name, stamp, timeout in [('detections', frame.stamp, c.input_timeout_s),
+                                     ('speed', speed_stamp, c.input_timeout_s),
+                                     ('lane path', lane_stamp, c.lane_timeout_s)]:
             if not _finite_number(stamp):
                 return self._fault(f'missing/invalid {name} timestamp')
-            if now - stamp > c.input_timeout_s:
+            if now - stamp > timeout:
                 return self._fault(f'stale {name}')
             if stamp - now > c.future_tolerance_s:
                 return self._fault(f'future {name} timestamp')
