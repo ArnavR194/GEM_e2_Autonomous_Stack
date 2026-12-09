@@ -57,6 +57,13 @@ class PedestrianSignNode(Node):
         self.declare_parameter("max_age_s", 0.0)           # skip frames older than this; 0 = off
         self.declare_parameter("publish_debug", True)      # turn off on the car
 
+        self.declare_parameter("ground_fallback", False)  # people only, when depth is missing
+        self.declare_parameter("ground_z", -0.07)           # road height in base_link (m); calibrate!
+        self.ground_fallback = self.get_parameter("ground_fallback").value
+        self.ground_z = self.get_parameter("ground_z").value
+        self.declare_parameter("debug_ground_compare", False)
+        self.debug_ground = self.get_parameter("debug_ground_compare").value
+
         self.person_conf = self.get_parameter("person_conf").value
         self.sign_conf = self.get_parameter("sign_conf").value
         self.kinds = dict(KINDS) if self.get_parameter("detect_people").value \
@@ -111,17 +118,14 @@ class PedestrianSignNode(Node):
             self.cam_frame = msg.header.frame_id
             self.get_logger().info(f"camera_info received, frame={self.cam_frame}")
 
-    def to_base_link(self, depth, cx, cy, w, h):
-        """Box -> (forward_m, left_m) in base_link, or None if unavailable."""
-        z = median_depth(depth, cx, cy, w, h)
-        if z is None:
-            return None
+    def project(self, u, v, z):
+        """Pixel (u, v) at depth z (m) -> (forward_m, left_m) in base_link, or None if TF fails."""
         fx, fy, ppx, ppy = self.K
         pt = PointStamped()
         pt.header.frame_id = self.cam_frame
         pt.header.stamp = Time().to_msg()  # zero stamp = latest available transform
-        pt.point.x = (cx - ppx) * z / fx   # optical frame: x right, y down, z forward
-        pt.point.y = (cy - ppy) * z / fy
+        pt.point.x = (u - ppx) * z / fx    # optical frame: x right, y down, z forward
+        pt.point.y = (v - ppy) * z / fy
         pt.point.z = z
         try:
             out = self.tf_buffer.transform(
@@ -129,7 +133,59 @@ class PedestrianSignNode(Node):
         except tf2_ros.TransformException as e:
             self.get_logger().warn(f"TF failed: {e}", throttle_duration_sec=2.0)
             return None
-        return out.point.x, out.point.y  # base_link: x forward, y left
+        return out.point.x, out.point.y    # base_link: x forward, y left
+
+    def to_base_link(self, depth, cx, cy, w, h, kind, img_h):
+        """-> (forward, left, lat_min, lat_max, source) or None. source: 'depth' | 'ground'."""
+        z = median_depth(depth, cx, cy, w, h)
+        if z is None:
+            feet = cy + h / 2
+            if (not self.ground_fallback or kind != "person"
+                    or feet > img_h - 3):          # feet cut off by the image bottom
+                return None
+            g = self.ground_extent(cx, feet, w)
+            return None if g is None else (*g, "ground")
+        center = self.project(cx, cy, z)
+        if center is None:
+            return None
+        a = self.project(cx - w / 2, cy, z)
+        b = self.project(cx + w / 2, cy, z)
+        if a is None or b is None:
+            return center[0], center[1], center[1], center[1], "depth"
+        return center[0], center[1], min(a[1], b[1]), max(a[1], b[1]), "depth"
+
+    def ground_extent(self, cx, feet_v, w):
+        """Feet pixel row -> (forward, left, lat_min, lat_max) on the ground plane, or None."""
+        fx, fy, ppx, ppy = self.K
+
+        def tf(x, y, z):
+            pt = PointStamped()
+            pt.header.frame_id = self.cam_frame
+            pt.header.stamp = Time().to_msg()
+            pt.point.x, pt.point.y, pt.point.z = x, y, z
+            return self.tf_buffer.transform(
+                pt, self.target_frame, timeout=Duration(seconds=0.05)).point
+
+        def hit(o, p):
+            dz = p.z - o.z
+            if dz >= -1e-6:           # ray doesn't point down
+                return None
+            t = (self.ground_z - o.z) / dz
+            if t <= 0.0:
+                return None
+            return o.x + t * (p.x - o.x), o.y + t * (p.y - o.y)
+
+        try:
+            o = tf(0.0, 0.0, 0.0)     # camera origin in base_link
+            ray = lambda u: tf((u - ppx) / fx, (feet_v - ppy) / fy, 1.0)
+            c = hit(o, ray(cx))
+            a = hit(o, ray(cx - w / 2))
+            b = hit(o, ray(cx + w / 2))
+        except tf2_ros.TransformException:
+            return None
+        if c is None or a is None or b is None:
+            return None
+        return c[0], c[1], min(a[1], b[1]), max(a[1], b[1])
 
     def frame_callback(self, img_msg, depth_msg):
         if self.K is None:
@@ -147,6 +203,11 @@ class PedestrianSignNode(Node):
         try:
             frame = self.bridge.imgmsg_to_cv2(img_msg, "bgr8")
             depth = self.bridge.imgmsg_to_cv2(depth_msg, "passthrough")
+            # v = depth[np.isfinite(depth) & (depth > 0)]
+            # self.get_logger().info(
+            #     f"depth valid={v.size/depth.size:.0%} max={float(v.max()) if v.size else None}",
+            #     throttle_duration_sec=1.0)
+            stamp_s = img_msg.header.stamp.sec + img_msg.header.stamp.nanosec * 1e-9
             results = self.model.track(
                 frame, persist=True, tracker="botsort.yaml",
                 classes=list(self.kinds),
@@ -177,13 +238,24 @@ class PedestrianSignNode(Node):
                 track_id = f"{ID_PREFIX[kind]}-{int(box.id[0].item())}"
 
                 cx, cy, w, h = box.xywh[0].tolist()
-                pos = self.to_base_link(depth, cx, cy, w, h)
-                forward_m = left_m = None
+                pos = self.to_base_link(depth, cx, cy, w, h, kind, frame.shape[0])
+                forward_m = left_m = lat_min = lat_max = None
+                src = ""
                 if pos is not None:
-                    forward_m, left_m = pos
+                    forward_m, left_m, lat_min, lat_max, src = pos
 
-                # TODO: replace with the /lane/path corridor + person footprint
-                in_path = left_m is not None and abs(left_m) < self.half_width
+                if (self.debug_ground and kind == "person" and src == "depth"
+                        and cy + h / 2 <= frame.shape[0] - 3):
+                    g = self.ground_extent(cx, cy + h / 2, w)
+                    if g:
+                        self.get_logger().info(
+                            f"GCMP,{stamp_s:.3f},{track_id},{forward_m:.3f},{g[0]:.3f},"
+                            f"{cy + h / 2:.0f},{conf:.2f}")
+
+                # In path if any part of the box overlaps the corridor [-half_width, +half_width]
+                in_path = (lat_min is not None
+                            and lat_max > -self.half_width
+                            and lat_min < self.half_width)
                 # TODO: real relevance logic (sign governs our lane, people near the route)
                 # No distance (no valid depth in the box, or TF failed): report it as not relevant.
                 # gem_stop_logic treats a relevant object without forward_m as invalid input and
@@ -207,8 +279,10 @@ class PedestrianSignNode(Node):
                     x1, y1 = int(cx + w / 2), int(cy + h / 2)
                     color = (0, 0, 255) if in_path else (0, 255, 0)  # red = in path
                     cv2.rectangle(vis, (x0, y0), (x1, y1), color, 2)
-                    dist = f"{forward_m:.1f}m" if forward_m is not None else "no depth"
-                    cv2.putText(vis, f"{track_id} {conf:.2f} {dist}",
+                    dist = (f"{forward_m:.1f}m{'*' if src == 'ground' else ''}"
+                                if forward_m is not None else "no depth")
+                    lat = f" [{lat_min:+.1f},{lat_max:+.1f}]" if lat_min is not None else ""
+                    cv2.putText(vis, f"{track_id} {conf:.2f} {dist}{lat}",
                                 (x0, max(y0 - 6, 12)),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
 

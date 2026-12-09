@@ -1,17 +1,17 @@
 pedestrian_sign_node:
   ros__parameters:
-    # '' = installed models/yolov8n.pt (COCO: 0 = person, 11 = stop sign)
     model_path: ''
-    # stop signs only for now: people are not reported, so gem_stop_logic never yields.
-    # Set true once in_path / relevant are implemented for pedestrians.
-    detect_people: false
-    person_conf: 0.3
+    # people and stop signs. in_path is a straight-corridor box-overlap check;
+    # relevant is true whenever a distance exists
+    detect_people: true
+    # people with no depth get a ground-plane position (marked * in the debug label)
+    ground_fallback: true
+    ground_z: -0.07            # road height in base_link; fitted against depth, not tape-checked
+    debug_ground_compare: false
+    person_conf: 0.5           # match gem_stop_logic confidence_threshold
     sign_conf: 0.5
-    # a stop sign (~0.75 m) is only ~13 px wide at 15 m on the 640x360 ZED image; smaller
-    # inference sizes are faster but lose far signs
     imgsz: 640
     target_frame: base_link
-    corridor_half_width_m: 1.5
+    corridor_half_width_m: 1.5   # set to vehicle half-width + margin
     max_age_s: 0.0
-    # debug overlay on /perception/debug_image; costs a copy + encode per frame
-    publish_debug: true
+    publish_debug: true          # set false on the car

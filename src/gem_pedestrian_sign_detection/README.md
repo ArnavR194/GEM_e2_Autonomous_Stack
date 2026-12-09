@@ -2,7 +2,7 @@
 
 Camera-based detector for **pedestrians** and **stop signs** on the GEM e2 (ZED2 front camera). It covers the perception half of objectives **O4** (stop for a stop sign or crossing pedestrians) and **O5** (resume automatically). It does not decide when to stop or drive the car. It reports what is ahead, how far away it is, and whether it matters, and the stop logic decides what to do.
 
-**Status:** the node runs on the recorded bag and publishes. `in_path` is a crude placeholder and `relevant` is always `true` (see [Known limitations](#known-limitations)). It has not been tested against real pedestrians or stop signs, and it has not run on the car.
+**Status:** the node runs on the recorded bag and publishes. `in_path` is a box-overlap check against a fixed corridor around the car's forward axis (not `/lane/path`). `relevant` is true only when a distance is available. Depth and an optional ground-plane fallback were cross-checked against each other on the bag (agreement within roughly 1 m at 6-10 m); neither has been checked against tape-measured distances, and lateral extents are unchecked. It has not been tested with real crossings or on the car.
 
 ## Where it fits
 
@@ -35,10 +35,17 @@ For every synchronized image + depth pair:
 
 1. **Detect** people and stop signs with YOLO (COCO classes `person` = 0, `stop sign` = 11). The node logs `model.names` at startup so the mapping can be confirmed.
 2. **Track** them with BoT-SORT (`model.track(..., persist=True)`) so each object keeps an ID across frames. The FSM depends on this: it counts *distinct* pedestrians that cross, and it avoids stopping twice for the same sign. IDs are prefixed by kind (`person-12`, `sign-7`) so they are unique across both classes.
-3. **Estimate range.** Take the median of valid depth pixels (finite, > 0) over the middle ~50% of the box. Single pixels are noisy and often land on the background. Too few valid pixels means no distance, not a guess.
+3. **Estimate range.** Take the median of valid depth pixels (finite, > 0) over the middle ~50% of the box. Too few valid pixels means no distance, not a guess. The recorded ZED depth is capped at 10 m from the camera (about 10.4 m `forward_m`), so nothing farther gets a depth distance. If `ground_fallback` is on, a person with no depth gets a position from the ground plane instead (see below).
+
 4. **Convert to the vehicle frame.** Back-project the box center through the ZED intrinsics (`camera_info`) into the optical frame, then transform to `base_link` with TF. Raw depth Z is distance along the camera axis, not forward distance from the car. `base_link` is midway between the axles (x forward, y left).
-5. **Classify** `in_path` (is it in the corridor the car will drive through) and `relevant` (should it affect driving at all). Both are placeholders for now.
+5. **Classify.** `in_path` is true if any part of the person's box overlaps `±corridor_half_width_m` of the car's forward axis in `base_link`. The box's left and right edges are projected at the median depth and transformed through TF. It does not use `/lane/path`, so it is wrong on curves. `relevant` is true only when `forward_m` is available. A detection with no distance is reported `relevant: false`, so **the FSM ignores it and will not stop for it.**
 6. **Publish** one message per processed frame on `/perception/obstacles`, stamped with the **original image time**.
+
+### Ground-plane fallback (people only, off by default)
+
+With `ground_fallback:=true`, a person whose box has no valid depth gets a position from the point where the ray through the bottom of the box meets the ground (`z = ground_z` in `base_link`), using camera_info and TF only. Estimates are marked `*` in the debug label. It is skipped for stop signs (elevated) and for boxes whose bottom touches the image edge (feet cut off).
+
+Accuracy depends on camera height and pitch in TF, on `ground_z`, and on flat ground, and range error grows roughly with distance squared. On the bag it agreed with depth within roughly 1 m at 6-10 m, with larger scatter near 10 m. It is not calibrated against tape-measured distances. Calibrate `ground_z` at taped distances before relying on it.
 
 ## Interfaces
 
@@ -166,6 +173,10 @@ rqt_image_view          # /perception/debug_image
 | `max_age_s` | 0.0 (off) | Skip frames older than this. Sim time only |
 | `publish_debug` | true | Publish `/perception/debug_image`. Set false on the car |
 | `detect_people` | true (config: false) | false = track and report stop signs only |
+| `corridor_half_width_m` | 1.5 | `in_path` threshold. Compared against the person's box edges, so it is stricter than the old center-only check. Set it to vehicle half-width plus margin |
+| `ground_fallback` | false | People only: estimate position from the ground plane when depth is missing |
+| `ground_z` | 0.0 | Road height in `base_link` (m). Uncalibrated. Camera is 1.365 m above `base_link` |
+| `debug_ground_compare` | false | Log depth vs ground-plane distance per person, for calibration |
 
 The node's thresholds are deliberately looser than the FSM's. The FSM applies its own confidence threshold and confirmation logic.
 
@@ -182,10 +193,15 @@ Move on only when each stage passes.
 
 Measured so far (laptop, CPU only, no GPU): about 11-15 Hz against a ~29 Hz camera, with occasional gaps of 0.4-0.6 s and one 2.3 s gap. That is too slow and uneven for stable FSM operation, so expect `FAILSAFE` drops until inference is faster. The car's GPU is still an open question.
 
+On the bag, people got depth distances out to about 10.3 m `forward_m`; beyond that there is no depth. Some boxes get none at shorter range because too few valid pixels fall in the central region. The debug label shows `[lat_min,lat_max]` (the box's lateral extent in `base_link`). Check it against a tape live, and check the left/right sign by walking to the car's left.
+
 ## Known limitations
 
-- **`in_path` is a placeholder:** `abs(left_m) < corridor_half_width_m`. It should compare the person's body footprint against the `/lane/path` corridor, including vehicle width and a margin.
-- **`relevant` is always `true`:** every detected stop sign counts, including ones for cross streets. It needs real logic: signs that govern our lane, and pedestrians near the route, including people waiting beside the path.
+- **`in_path` is a fixed straight corridor:** box edges against `±corridor_half_width_m`. It ignores curves and `/lane/path`. Lateral extents are not yet checked against tape.
+- **`relevant` is true whenever a distance exists:** no logic for signs governing our lane or people away from the route. A detection with no distance is reported irrelevant and the **FSM does not stop for it**. With `ground_fallback` off, a person with no depth at 5-10 m will not stop the car.
+- **Depth cap:** recorded depth is limited to 10 m. Raise `depth.max_depth` and relax confidence filtering in the ZED wrapper config for live runs, and verify at 8 m before testing.
+- **Confidence mismatch:** this node reports people at `person_conf` 0.3, but the FSM ignores anything under its `confidence_threshold` (0.5). Align them.
+- **Ground-plane fallback is uncalibrated** (see above).
 - **`track_run_1` may contain no people or stop signs.** Then every message is empty and the interesting paths cannot be tested. Record a bag with a person at tape-measured distances (e.g. 3, 5, 8, 10 m) crossing the path, plus a stop sign in view.
 - **Depth and distance are unvalidated** against real ranges. The stop-sign standoff (3 m default in the FSM) is not a measured stop-line offset.
 - **CPU-only inference** is slow (see above).
