@@ -57,7 +57,7 @@ class PedestrianSignNode(Node):
         self.declare_parameter("imgsz", 640)               # try 320-416 for CPU speed
         self.declare_parameter("target_frame", "base_link")
         # in_path: +- this around the lane path
-        self.declare_parameter("corridor_half_width_m", 1.5)
+        self.declare_parameter("corridor_half_width_m", 1.3)
         # people within this much of the corridor are relevant (waiting beside it to cross);
         # farther out they are bystanders and cannot start a stop
         self.declare_parameter("near_path_margin_m", 2.0)

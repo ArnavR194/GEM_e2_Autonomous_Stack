@@ -173,7 +173,7 @@ rqt_image_view          # /perception/debug_image
 | `max_age_s` | 0.0 (off) | Skip frames older than this. Sim time only |
 | `publish_debug` | true | Publish `/perception/debug_image`. Set false on the car |
 | `detect_people` | true (config: false) | false = track and report stop signs only |
-| `corridor_half_width_m` | 1.5 | `in_path` threshold around the lane path. Compared against the person's box edges. Set it to vehicle half-width plus margin |
+| `corridor_half_width_m` | 1.3 | `in_path` threshold around the lane path. Compared against the person's box edges. Vehicle half-width (~0.7 m) plus 0.6 m margin; at 1.5 a person walking on the lane line in e2_run2 clipped it |
 | `near_path_margin_m` | 2.0 | People within `corridor_half_width_m` + this of the path are relevant (waiting to cross); farther out they are ignored |
 | `lane_path_timeout_s` | 1.0 | Use `/lane/path` for the corridor if it arrived within this time, else straight ahead |
 | `sign_veto_conf` | 0.4 | Drop a relevant `person` box with a stop sign (this confidence) in its upper part: the sign on its stand. 0 = off. About 10 ms per relevant person on CPU |
@@ -201,7 +201,7 @@ On the bag, people got depth distances out to about 10.3 m `forward_m`; beyond t
 ## Known limitations
 
 - **The corridor is only as good as `/lane/path`:** a person standing on the lane can hide its lines and bend the path. With no fresh path the corridor is straight ahead. Lateral extents are not yet checked against tape.
-- **Sign relevance:** every stop sign with a distance is relevant, including ones for cross streets. People are relevant within `near_path_margin_m` of the corridor, so keep bystanders more than ~3.5 m from the lane centre at a stop sign. A detection with no distance is reported irrelevant and the **FSM does not stop for it**. With `ground_fallback` off, a person with no depth at 5-10 m will not stop the car.
+- **Sign relevance:** every stop sign with a distance is relevant, including ones for cross streets. People are relevant within `near_path_margin_m` of the corridor, so keep bystanders more than ~3.3 m from the lane centre at a stop sign. A detection with no distance is reported irrelevant and the **FSM does not stop for it**. With `ground_fallback` off, a person with no depth at 5-10 m will not stop the car.
 - **Depth cap:** recorded depth is limited to 10 m. Raise `depth.max_depth` and relax confidence filtering in the ZED wrapper config for live runs, and verify at 8 m before testing.
 - **Confidence mismatch:** this node reports people at `person_conf` 0.3, but the FSM ignores anything under its `confidence_threshold` (0.5). Align them.
 - **Ground-plane fallback is uncalibrated** (see above).
