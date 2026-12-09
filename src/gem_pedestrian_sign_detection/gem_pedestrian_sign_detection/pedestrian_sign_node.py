@@ -63,6 +63,10 @@ class PedestrianSignNode(Node):
         self.declare_parameter("near_path_margin_m", 2.0)
         # the corridor follows /lane/path if one arrived within this time, else straight ahead
         self.declare_parameter("lane_path_timeout_s", 1.0)
+        # YOLO calls a stop sign on its stand a "person" at 10-13 m (e2_run2: 0.58-0.66 conf, in
+        # the corridor -> pedestrian stop + endless two-crossing wait). A person box with a stop
+        # sign in its upper part (second YOLO pass on a window around it) is dropped. 0 = off
+        self.declare_parameter("sign_veto_conf", 0.4)
         self.declare_parameter("max_age_s", 0.0)           # skip frames older than this; 0 = off
         self.declare_parameter("publish_debug", True)      # turn off on the car
 
@@ -82,6 +86,7 @@ class PedestrianSignNode(Node):
         self.half_width = self.get_parameter("corridor_half_width_m").value
         self.near_margin = self.get_parameter("near_path_margin_m").value
         self.lane_path_timeout = self.get_parameter("lane_path_timeout_s").value
+        self.sign_veto_conf = self.get_parameter("sign_veto_conf").value
         self.max_age = self.get_parameter("max_age_s").value
         self.publish_debug = self.get_parameter("publish_debug").value
 
@@ -91,6 +96,8 @@ class PedestrianSignNode(Node):
             model_path = os.path.join(
                 get_package_share_directory(PACKAGE_NAME), "models", "yolov8n.pt")
         self.model = YOLO(model_path)
+        # separate instance: predict() on the tracking model would feed the crops to its tracker
+        self.veto_model = YOLO(model_path) if self.sign_veto_conf > 0.0 else None
         for cid, kind in self.kinds.items():
             name = self.model.names.get(cid)
             self.get_logger().info(f"class {cid} = '{name}' (expected for {kind})")
@@ -147,6 +154,23 @@ class PedestrianSignNode(Node):
         if age > self.lane_path_timeout:
             return 0.0
         return path_lateral_at(self.lane_xy, forward_m)
+
+    def is_sign_stand(self, frame, cx, cy, w, h):
+        """True if a stop sign sits in the upper part of this person box (a sign on its stand)."""
+        H, W = frame.shape[:2]
+        top = cy - h / 2
+        half = max(128.0, 2.0 * h) / 2       # square window around the top quarter of the box
+        wy = top + 0.25 * h
+        x0, x1 = int(max(cx - half, 0)), int(min(cx + half, W))
+        y0, y1 = int(max(wy - half, 0)), int(min(wy + half, H))
+        if x1 - x0 < 8 or y1 - y0 < 8:
+            return False
+        res = self.veto_model.predict(frame[y0:y1, x0:x1], classes=[11], conf=self.sign_veto_conf,
+                                      imgsz=320, verbose=False)
+        for (sx, sy, _, _) in res[0].boxes.xywh.tolist():
+            if abs(sx + x0 - cx) < 0.75 * w and top - 0.2 * h < sy + y0 < cy:
+                return True
+        return False
 
     def project(self, u, v, z):
         """Pixel (u, v) at depth z (m) -> (forward_m, left_m) in base_link, or None if TF fails."""
@@ -299,6 +323,11 @@ class PedestrianSignNode(Node):
                 # person who already entered the path after they walk out of this zone.)
                 # TODO: signs governing our lane only
                 relevant = forward_m is not None and (kind != "person" or near)
+                if (relevant and kind == "person" and self.veto_model is not None
+                        and self.is_sign_stand(frame, cx, cy, w, h)):
+                    self.get_logger().info(f"{track_id}: stop sign on a stand, not a person",
+                                           throttle_duration_sec=2.0)
+                    continue
                 if forward_m is None:
                     self.get_logger().warn(f"{track_id}: no depth/TF, ignored this frame",
                                            throttle_duration_sec=2.0)

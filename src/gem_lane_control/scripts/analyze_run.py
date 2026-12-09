@@ -133,6 +133,11 @@ def load_bag(bag, replay=None, model=None):
             from gem_lane_detection.classical import detect_lane_pixels as segment
 
     for path in _mcap_files(bag):
+        # schema ids are per file: a split bag (run_0.mcap, run_1.mcap, ...) numbers them
+        # differently in each, and DecoderFactory caches by id too. Fresh ones per file, or every
+        # file after the first decodes with the wrong message types (and fails)
+        decoders = {}
+        factory = DecoderFactory()
         with open(path, "rb") as fh:
             for schema, ch, msg in make_reader(fh).iter_messages(topics=sorted(wanted)):
                 t = msg.log_time * 1e-9
