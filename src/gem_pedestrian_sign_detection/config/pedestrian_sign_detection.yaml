@@ -1,8 +1,8 @@
 pedestrian_sign_node:
   ros__parameters:
     model_path: ''
-    # people and stop signs. in_path is a straight-corridor box-overlap check;
-    # relevant is true whenever a distance exists
+    # people and stop signs. in_path: box overlap with a corridor along /lane/path;
+    # relevant: has a distance (people: and on or beside the corridor)
     detect_people: true
     # people with no depth get a ground-plane position (marked * in the debug label)
     ground_fallback: true
@@ -12,6 +12,8 @@ pedestrian_sign_node:
     sign_conf: 0.5
     imgsz: 640
     target_frame: base_link
-    corridor_half_width_m: 1.5   # set to vehicle half-width + margin
+    corridor_half_width_m: 1.5   # in_path: +- this around /lane/path; vehicle half-width + margin
+    near_path_margin_m: 2.0      # people this far beyond the corridor are relevant (waiting to cross)
+    lane_path_timeout_s: 1.0     # older /lane/path: corridor straight ahead
     max_age_s: 0.0
     publish_debug: true          # set false on the car

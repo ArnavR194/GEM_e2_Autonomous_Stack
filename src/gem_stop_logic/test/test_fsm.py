@@ -185,6 +185,68 @@ class BehaviorTests(unittest.TestCase):
         self.assertEqual(decision.state, State.YIELD_PEDESTRIANS)
         self.assertEqual(decision.pedestrians_crossed, 0)
 
+    def test_lost_track_stops_blocking_after_ped_lost_s_but_is_not_counted(self):
+        # p2's track is lost inside the path (tracker drop / ID switch); p1 and p3 cross
+        self.cross('p1')
+        self.tick(person('p2'))
+        self.assertEqual(self.cross('p3').pedestrians_crossed, 2)
+        self.assertEqual(self.repeat(20).state, State.YIELD_PEDESTRIANS)  # p2 lost < 3 s
+        decisions = [self.tick() for _ in range(20)]  # lost 3 s, then the clear interval
+        # p2 was never seen leaving the path: it stops blocking but is not counted
+        self.assertEqual(max(d.pedestrians_crossed for d in decisions), 2)
+        decision = decisions[-1]
+        self.assertIn(decision.state, (State.RESUME, State.CRUISE))
+
+    def test_two_people_crossing_at_once_from_opposite_sides(self):
+        self.repeat(7)
+        decision = self.tick(person('p1'), person('p2'))
+        self.assertEqual(decision.state, State.YIELD_PEDESTRIANS)
+        self.repeat(10, person('p1'), person('p2'))      # both on the road
+        decision = self.repeat(3, person('p1', inside=False), person('p2', inside=False))
+        self.assertEqual(decision.pedestrians_crossed, 2)
+        self.assertIn(self.repeat(6).state, (State.RESUME, State.CRUISE))
+
+    def test_simultaneous_crossing_with_tracker_id_switch_when_they_pass(self):
+        # they overlap in the image mid-road: p2's track is lost and the person comes back as p3
+        self.repeat(7)
+        self.repeat(5, person('p1'), person('p2'))
+        self.repeat(5, person('p1'), person('p3'))
+        decision = self.repeat(3, person('p1', inside=False), person('p3', inside=False))
+        self.assertEqual(decision.pedestrians_crossed, 2)
+        self.assertEqual(decision.state, State.YIELD_PEDESTRIANS)  # p2 lost < ped_lost_s
+        self.assertIn(self.repeat(30).state, (State.RESUME, State.CRUISE))
+
+    def test_person_leaving_the_view_after_exiting_the_path_counts_after_ped_lost_s(self):
+        # crossing close in front of the car: seen outside the path once, then out of view
+        for track in ('p1', 'p2'):
+            self.tick(person(track))
+            self.tick(person(track, inside=False))
+            self.assertEqual(self.repeat(25).state, State.YIELD_PEDESTRIANS)
+            decision = self.repeat(6)
+        self.assertEqual(decision.pedestrians_crossed, 2)
+        self.assertIn(self.repeat(6).state, (State.RESUME, State.CRUISE))
+
+    def test_entered_person_is_followed_after_walking_out_of_the_relevant_zone(self):
+        self.tick(person('p1'))
+        far_side = replace(person('p1', inside=False), relevant=False)
+        self.assertEqual(self.repeat(3, far_side).pedestrians_crossed, 1)
+        # someone who never entered stays ignored
+        self.assertEqual(self.repeat(3, replace(person('p9'), relevant=False))
+                         .pedestrians_crossed, 1)
+
+    def test_crossings_still_count_while_the_lane_path_is_stale(self):
+        # people standing on the lane hide its lines; the car stays stopped, crossings count
+        stale = dict(lane_stamp=None)
+        self.tick(person('p1'))
+        decision = self.repeat(3, person('p1', inside=False), **stale)
+        self.assertEqual(decision.state, State.FAILSAFE)
+        self.assertEqual(decision.pedestrians_crossed, 1)
+        self.tick(person('p2'), **stale)
+        decision = self.repeat(3, person('p2', inside=False), **stale)
+        self.assertEqual(decision.pedestrians_crossed, 2)
+        self.assertEqual(self.repeat(10, **stale).state, State.FAILSAFE)  # no release without lane
+        self.assertEqual(self.repeat(6).state, State.RESUME)
+
     def test_exit_requires_continuous_observation_and_not_duplicate_ticks(self):
         self.tick(person())
         self.tick(person(inside=False))

@@ -9,6 +9,7 @@ import tf2_geometry_msgs  # noqa: F401  (registers PointStamped with tf2)
 from ament_index_python.packages import get_package_share_directory
 from cv_bridge import CvBridge
 from geometry_msgs.msg import PointStamped
+from nav_msgs.msg import Path
 from message_filters import ApproximateTimeSynchronizer, Subscriber
 from rclpy.duration import Duration
 from rclpy.node import Node
@@ -17,6 +18,8 @@ from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import String
 from ultralytics import YOLO
+
+from gem_pedestrian_sign_detection.geometry import classify_person, path_lateral_at
 
 PACKAGE_NAME = "gem_pedestrian_sign_detection"
 
@@ -53,7 +56,13 @@ class PedestrianSignNode(Node):
         self.declare_parameter("detect_people", True)
         self.declare_parameter("imgsz", 640)               # try 320-416 for CPU speed
         self.declare_parameter("target_frame", "base_link")
-        self.declare_parameter("corridor_half_width_m", 1.5)  # placeholder for in_path
+        # in_path: +- this around the lane path
+        self.declare_parameter("corridor_half_width_m", 1.5)
+        # people within this much of the corridor are relevant (waiting beside it to cross);
+        # farther out they are bystanders and cannot start a stop
+        self.declare_parameter("near_path_margin_m", 2.0)
+        # the corridor follows /lane/path if one arrived within this time, else straight ahead
+        self.declare_parameter("lane_path_timeout_s", 1.0)
         self.declare_parameter("max_age_s", 0.0)           # skip frames older than this; 0 = off
         self.declare_parameter("publish_debug", True)      # turn off on the car
 
@@ -71,6 +80,8 @@ class PedestrianSignNode(Node):
         self.imgsz = self.get_parameter("imgsz").value
         self.target_frame = self.get_parameter("target_frame").value
         self.half_width = self.get_parameter("corridor_half_width_m").value
+        self.near_margin = self.get_parameter("near_path_margin_m").value
+        self.lane_path_timeout = self.get_parameter("lane_path_timeout_s").value
         self.max_age = self.get_parameter("max_age_s").value
         self.publish_debug = self.get_parameter("publish_debug").value
 
@@ -105,7 +116,11 @@ class PedestrianSignNode(Node):
             [img_sub, depth_sub], queue_size=1, slop=0.05)
         self.sync.registerCallback(self.frame_callback)
 
-        # TODO: subscribe to /lane/path for the real in_path corridor check
+        # planned path (base_link) for the in_path corridor; on curves the straight-ahead corridor
+        # pointed off the track at bystanders
+        self.lane_xy = None
+        self.lane_time = None
+        self.create_subscription(Path, "/lane/path", self.path_callback, qos_profile_sensor_data)
 
         # ---- publishers ----
         self.pub = self.create_publisher(String, "/perception/obstacles", 10)
@@ -117,6 +132,21 @@ class PedestrianSignNode(Node):
             self.K = (k[0], k[4], k[2], k[5])  # fx, fy, cx, cy
             self.cam_frame = msg.header.frame_id
             self.get_logger().info(f"camera_info received, frame={self.cam_frame}")
+
+    def path_callback(self, msg):
+        if msg.header.frame_id != self.target_frame or len(msg.poses) < 2:
+            return
+        self.lane_xy = [(p.pose.position.x, p.pose.position.y) for p in msg.poses]
+        self.lane_time = self.get_clock().now()
+
+    def corridor_center(self, forward_m):
+        """Lateral (m, + left) of the corridor centre at forward_m: on /lane/path if fresh."""
+        if self.lane_time is None:
+            return 0.0
+        age = (self.get_clock().now() - self.lane_time).nanoseconds * 1e-9
+        if age > self.lane_path_timeout:
+            return 0.0
+        return path_lateral_at(self.lane_xy, forward_m)
 
     def project(self, u, v, z):
         """Pixel (u, v) at depth z (m) -> (forward_m, left_m) in base_link, or None if TF fails."""
@@ -252,16 +282,24 @@ class PedestrianSignNode(Node):
                             f"GCMP,{stamp_s:.3f},{track_id},{forward_m:.3f},{g[0]:.3f},"
                             f"{cy + h / 2:.0f},{conf:.2f}")
 
-                # In path if any part of the box overlaps the corridor [-half_width, +half_width]
-                in_path = (lat_min is not None
-                            and lat_max > -self.half_width
-                            and lat_min < self.half_width)
-                # TODO: real relevance logic (sign governs our lane, people near the route)
+                # in_path: any part of the box overlaps +-half_width around the lane path at the
+                # object's distance. near: within half_width + near_path_margin_m of it.
+                in_path = near = False
+                if lat_min is not None:
+                    center = self.corridor_center(forward_m)
+                    in_path, near = classify_person(lat_min, lat_max, center,
+                                                    self.half_width, self.near_margin)
                 # No distance (no valid depth in the box, or TF failed): report it as not relevant.
                 # gem_stop_logic treats a relevant object without forward_m as invalid input and
-                # goes to FAILSAFE (target 0), which held the car at signs cut off by the image edge
-                relevant = forward_m is not None
-                if not relevant:
+                # goes to FAILSAFE (target 0), which held the car at signs cut off by the image
+                # edge.
+                # People are relevant only on or beside the route: at a stop sign the stop logic
+                # waits for two crossings if ANY relevant person is in view, so a bystander off
+                # to the side would hold the car there forever. (The stop logic keeps following a
+                # person who already entered the path after they walk out of this zone.)
+                # TODO: signs governing our lane only
+                relevant = forward_m is not None and (kind != "person" or near)
+                if forward_m is None:
                     self.get_logger().warn(f"{track_id}: no depth/TF, ignored this frame",
                                            throttle_duration_sec=2.0)
 
@@ -277,7 +315,8 @@ class PedestrianSignNode(Node):
                 if vis is not None:
                     x0, y0 = int(cx - w / 2), int(cy - h / 2)
                     x1, y1 = int(cx + w / 2), int(cy + h / 2)
-                    color = (0, 0, 255) if in_path else (0, 255, 0)  # red = in path
+                    # red = in path, orange = beside it (relevant), green = ignored
+                    color = (0, 0, 255) if in_path else (0, 165, 255) if relevant else (0, 255, 0)
                     cv2.rectangle(vis, (x0, y0), (x1, y1), color, 2)
                     dist = (f"{forward_m:.1f}m{'*' if src == 'ground' else ''}"
                                 if forward_m is not None else "no depth")

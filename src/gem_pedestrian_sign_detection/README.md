@@ -2,7 +2,7 @@
 
 Camera-based detector for **pedestrians** and **stop signs** on the GEM e2 (ZED2 front camera). It covers the perception half of objectives **O4** (stop for a stop sign or crossing pedestrians) and **O5** (resume automatically). It does not decide when to stop or drive the car. It reports what is ahead, how far away it is, and whether it matters, and the stop logic decides what to do.
 
-**Status:** the node runs on the recorded bag and publishes. `in_path` is a box-overlap check against a fixed corridor around the car's forward axis (not `/lane/path`). `relevant` is true only when a distance is available. Depth and an optional ground-plane fallback were cross-checked against each other on the bag (agreement within roughly 1 m at 6-10 m); neither has been checked against tape-measured distances, and lateral extents are unchecked. It has not been tested with real crossings or on the car.
+**Status:** the node runs on the recorded bag and publishes. `in_path` is a box-overlap check against a corridor that follows `/lane/path` (straight ahead when no fresh path). `relevant` needs a distance, and for people also that they are on or beside that corridor. Depth and an optional ground-plane fallback were cross-checked against each other on the bag (agreement within roughly 1 m at 6-10 m); neither has been checked against tape-measured distances, and lateral extents are unchecked. It has not been tested with real crossings or on the car.
 
 ## Where it fits
 
@@ -38,7 +38,7 @@ For every synchronized image + depth pair:
 3. **Estimate range.** Take the median of valid depth pixels (finite, > 0) over the middle ~50% of the box. Too few valid pixels means no distance, not a guess. The recorded ZED depth is capped at 10 m from the camera (about 10.4 m `forward_m`), so nothing farther gets a depth distance. If `ground_fallback` is on, a person with no depth gets a position from the ground plane instead (see below).
 
 4. **Convert to the vehicle frame.** Back-project the box center through the ZED intrinsics (`camera_info`) into the optical frame, then transform to `base_link` with TF. Raw depth Z is distance along the camera axis, not forward distance from the car. `base_link` is midway between the axles (x forward, y left).
-5. **Classify.** `in_path` is true if any part of the person's box overlaps `±corridor_half_width_m` of the car's forward axis in `base_link`. The box's left and right edges are projected at the median depth and transformed through TF. It does not use `/lane/path`, so it is wrong on curves. `relevant` is true only when `forward_m` is available. A detection with no distance is reported `relevant: false`, so **the FSM ignores it and will not stop for it.**
+5. **Classify.** The corridor centre at the object's distance comes from the latest `/lane/path` (received within `lane_path_timeout_s`), starting at the car (origin) and continuing along the path's last segment past its end. Without a fresh path it is straight ahead. `in_path` is true if any part of the box overlaps `±corridor_half_width_m` of that centre. The box's left and right edges are projected at the median depth and transformed through TF. A person is `relevant` only with a distance **and** within `corridor_half_width_m + near_path_margin_m` of the centre (on the route or waiting beside it). Bystanders farther out cannot start a stop; at a stop sign any relevant person makes the car wait for two crossings. A stop sign is relevant whenever it has a distance. A detection with no distance is reported `relevant: false`, so **the FSM ignores it and will not stop for it.** Debug boxes: red = in path, orange = relevant, green = ignored.
 6. **Publish** one message per processed frame on `/perception/obstacles`, stamped with the **original image time**.
 
 ### Ground-plane fallback (people only, off by default)
@@ -173,7 +173,9 @@ rqt_image_view          # /perception/debug_image
 | `max_age_s` | 0.0 (off) | Skip frames older than this. Sim time only |
 | `publish_debug` | true | Publish `/perception/debug_image`. Set false on the car |
 | `detect_people` | true (config: false) | false = track and report stop signs only |
-| `corridor_half_width_m` | 1.5 | `in_path` threshold. Compared against the person's box edges, so it is stricter than the old center-only check. Set it to vehicle half-width plus margin |
+| `corridor_half_width_m` | 1.5 | `in_path` threshold around the lane path. Compared against the person's box edges. Set it to vehicle half-width plus margin |
+| `near_path_margin_m` | 2.0 | People within `corridor_half_width_m` + this of the path are relevant (waiting to cross); farther out they are ignored |
+| `lane_path_timeout_s` | 1.0 | Use `/lane/path` for the corridor if it arrived within this time, else straight ahead |
 | `ground_fallback` | false | People only: estimate position from the ground plane when depth is missing |
 | `ground_z` | 0.0 | Road height in `base_link` (m). Uncalibrated. Camera is 1.365 m above `base_link` |
 | `debug_ground_compare` | false | Log depth vs ground-plane distance per person, for calibration |
@@ -197,8 +199,8 @@ On the bag, people got depth distances out to about 10.3 m `forward_m`; beyond t
 
 ## Known limitations
 
-- **`in_path` is a fixed straight corridor:** box edges against `±corridor_half_width_m`. It ignores curves and `/lane/path`. Lateral extents are not yet checked against tape.
-- **`relevant` is true whenever a distance exists:** no logic for signs governing our lane or people away from the route. A detection with no distance is reported irrelevant and the **FSM does not stop for it**. With `ground_fallback` off, a person with no depth at 5-10 m will not stop the car.
+- **The corridor is only as good as `/lane/path`:** a person standing on the lane can hide its lines and bend the path. With no fresh path the corridor is straight ahead. Lateral extents are not yet checked against tape.
+- **Sign relevance:** every stop sign with a distance is relevant, including ones for cross streets. People are relevant within `near_path_margin_m` of the corridor, so keep bystanders more than ~3.5 m from the lane centre at a stop sign. A detection with no distance is reported irrelevant and the **FSM does not stop for it**. With `ground_fallback` off, a person with no depth at 5-10 m will not stop the car.
 - **Depth cap:** recorded depth is limited to 10 m. Raise `depth.max_depth` and relax confidence filtering in the ZED wrapper config for live runs, and verify at 8 m before testing.
 - **Confidence mismatch:** this node reports people at `person_conf` 0.3, but the FSM ignores anything under its `confidence_threshold` (0.5). Align them.
 - **Ground-plane fallback is uncalibrated** (see above).

@@ -31,6 +31,10 @@ stop_logic:
     ped_exit_frames: 3
     ped_exit_confirm_s: 0.3
     corridor_clear_s: 0.7
+    # an entered person not seen at all for this long stops blocking the release: counted as
+    # crossed if last seen outside the path (walked out of the camera view, e.g. close in front of
+    # the car), not counted if lost inside it. Stops one lost track holding the car forever
+    ped_lost_s: 3.0
     input_timeout_s: 0.5
     # lane gaps are bridged by gem_lane_control (coast_distance 4 m at hold_speed 0.8 m/s = 5 s),
     # which stops the car itself after that; only a dead lane detector should fault here
