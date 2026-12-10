@@ -152,13 +152,50 @@ python3 scripts/analyze_run.py compare results/run_M results/run_N --out results
 ```
 
 `analyze` writes `summary.md` / `summary.json`, `timeline.csv` (one row per 50 ms: speed, target,
-steering command and report, cross-track and heading error, path offset, state, autonomous flag)
-and `plots/` (`overview.png`, `distributions.png`, `lane_gaps.png`). `compare` makes a table and bar
-charts across runs (for example `main`'s tracker vs the arc model, classical vs ENet).
+steering command and report, cross-track and heading error, path offset and age, lane lost, state,
+autonomous flag) and `plots/` (`overview.png`, `distributions.png`, `lane_gaps.png`). `compare`
+makes a table and bar charts across runs (for example `main`'s tracker vs the arc model, classical
+vs ENet).
+
+### Run-day checklist (cross-track error and loss of perception)
+
+1. **Sensors up with GNSS.** `export VEHICLE_NAME=e2` before `sensor_init`: it also starts the
+   Septentrio driver, and without the variable it loads the e4 config.
+2. **Check that GNSS is good enough to be ground truth.** `ros2 topic hz /navsatfix` should show
+   about 10 Hz. In `ros2 topic echo /navsatfix --once`, `status.status: 2` and
+   `position_covariance[0]` and `[4]` under about 0.02 (sigma under ~0.15 m) mean RTK corrections:
+   lane-level. `status: 0` with covariances around 1 or more is a standalone fix (1-2 m): the GNSS
+   cross-track error is then meaningless, and `analyze` says so under `gnss`. The camera cross-track
+   error and the loss-of-perception numbers don't need GNSS.
+3. **Record one reference lap.** Drive one slow lap by hand, as centred in the lane as you can,
+   **in the same direction as the autonomous runs** (the antenna is not on the centre line, so an
+   opposite-direction lap shifts the reference by twice its offset). Record it with the same
+   command as a run, e.g. `-o ref_lap`. Note when the lap starts and ends (s from the start of
+   the recording) so `--reference-window` can leave out driving onto and off the track.
+4. **Record every autonomous run** with the command above, started before LB+RB. One bag per
+   attempt, failed ones included (`run_1`, `run_2`, ...).
+5. **Analyze** (on a laptop, no ROS):
+   ```bash
+   python3 scripts/analyze_run.py analyze run_1 --out results/run_1 \
+       --reference ref_lap --reference-window 10-80
+   python3 scripts/analyze_run.py compare results/run_* --out results/all
+   ```
+   The numbers to report:
+   - cross-track error, true: `lateral.all_driving.xte_gnss_m` (RMS, mean, 95th pct, max)
+   - cross-track error, camera: `lateral.all_driving.xte_camera_m` (relative to the detected
+     lane, so it misses detection errors)
+   - loss of perception: `perception_loss` (time and distance with no lane path newer than
+     0.3 s during autonomous driving: total, share, episodes, longest)
+   - GNSS quality: `gnss` (fix type, horizontal sigma, `lane_level`)
+
+   The reference lap is driven by a person, so the GNSS error includes how well that lap was
+   centred (expect about ±0.1-0.2 m).
 
 | group | statistic | from |
 |---|---|---|
 | perception | path availability, tracker mode (both / one line / lost), lane width, frame-to-frame path jump 5 m ahead, lane-loss gaps in metres driven, camera-to-path latency, detector time | `/lane/path`, `/lane/status` |
+| loss of perception | time and distance with no lane path newer than 0.3 s during autonomous driving: total, share of the run, episodes, longest (whole bag when there is no PACMod data) | `/lane/path`, `/pacmod/*`, speed |
+| GNSS | fix type shares, horizontal sigma (median, 95th pct), whether it is lane-level (95th pct ≤ 0.15 m) | `/navsatfix` |
 | lateral | cross-track and heading error (RMS, mean, 95th pct, max), per section (straight / curve by path curvature, plus `--sections` windows) | `/lane_control/cross_track`, `heading_error`, `curvature` |
 | lateral effort | front-wheel angle RMS, steering-wheel rate RMS / 95th pct, steering travel per metre, wiggle (RMS deviation from a 1 s average), reversals per second, actuator lag and error, lateral acceleration | `/pacmod/steering_cmd`, `steering_rpt`, speed |
 | longitudinal | speed error RMS, mean speed, startup time (LB+RB to moving) and time in each start-up phase | `target_speed`, speed, `/pacmod/enabled`, `/lane_control/phase` |
