@@ -7,6 +7,8 @@ Run statistics for lane following, from a recorded bag. No ROS needed.
     python3 scripts/analyze_run.py analyze ~/bags/e2_run2 --out results/e2_run2 --replay-detection classical
     # true cross-track error: GNSS of this run vs a hand-driven, centred reference lap
     python3 scripts/analyze_run.py analyze run_3 --out results/run_3 --reference ref_lap_bag
+    #   ...using only s 12-95 of the reference bag (leave out driving onto / off the track)
+    python3 scripts/analyze_run.py analyze run_3 --out results/run_3 --reference ref_lap_bag --reference-window 12-95
     # named time windows (s from bag start) reported separately
     python3 scripts/analyze_run.py analyze run_3 --out results/run_3 --sections "cone loop:20-32,straight:40-58"
     # several runs side by side -> <out>/compare.md, compare.csv, compare.png
@@ -17,6 +19,9 @@ Needs: pip install numpy scipy matplotlib mcap mcap-ros2-support (+ opencv, torc
 What is measured (see README "Run statistics"):
   perception   path availability, tracker mode, lane width, path jumps, lane-loss gaps in metres,
                camera -> path latency, detector time
+  perception_loss  time and distance with no fresh lane path during autonomous driving (total,
+               share, episodes, longest)
+  gnss         fix type and horizontal accuracy: whether the GNSS error below is lane-level
   lateral      cross-track and heading error from the camera (relative to the DETECTED lane),
                true cross-track error from GNSS when a reference lap is given, steering effort
                (angle, rate, travel per metre, wiggle, reversals), actuator lag, lateral accel
@@ -66,8 +71,13 @@ TOPICS = {
     "/lane_control/steer_gain": lambda m: m.data,
     "/lane/status": lambda m: json.loads(m.data),
     "/behavior/status": lambda m: json.loads(m.data),
-    "/navsatfix": lambda m: (m.latitude, m.longitude),
+    # lat, lon, NavSatStatus (-1 none, 0 fix, 1 SBAS, 2 GBAS/RTK), horizontal 1-sigma (m, NaN unknown)
+    "/navsatfix": lambda m: (m.latitude, m.longitude, m.status.status,
+                             math.sqrt(m.position_covariance[0] + m.position_covariance[4])
+                             if m.position_covariance_type > 0 else float("nan")),
 }
+GNSS_STATUS = {-1: "no_fix", 0: "fix", 1: "sbas", 2: "rtk_or_dgps"}
+LANE_LEVEL_STD = 0.15       # m: GNSS 95th-pct horizontal sigma good enough for lane-level error
 SHORT = {
     "/pacmod/vehicle_speed_rpt": "speed", "/pacmod/steering_cmd": "steer_cmd",
     "/pacmod/steering_rpt": "steer_rpt", "/pacmod/accel_cmd": "throttle",
@@ -234,6 +244,43 @@ def signed_distance_to_polyline(P, ref):
     return out
 
 
+def bag_start(signals):
+    """earliest message time in a loaded bag (the zero of --sections / --reference-window)"""
+    ts = [s[0] for k, s in signals.items() if k not in ("path", "frames", "replayed") and len(s[0])]
+    ts += [signals["frames"]] if len(signals["frames"]) else []
+    ts += [np.array([p[0] for p in signals["path"]])] if signals["path"] else []
+    return min(float(x.min()) for x in ts) if ts else 0.0
+
+
+def gnss_quality(gnss):
+    """fix type shares and horizontal accuracy of a (times, [(lat, lon, status, hstd)]) signal"""
+    gt, gv = gnss
+    if not len(gt):
+        return None
+    g = np.asarray(gv, float)
+    status = g[:, 2].astype(int)
+    hstd = g[:, 3]
+    q = {"fixes": int(len(gt)),
+         "rate_hz": r(len(gt) / (gt[-1] - gt[0]), 1) if len(gt) > 1 and gt[-1] > gt[0] else None,
+         "status_pct": {GNSS_STATUS.get(s, str(s)): r(100 * np.mean(status == s), 1) for s in sorted(set(status))}}
+    if not np.all(np.isnan(hstd)):
+        p95 = pct(hstd, 95)
+        q["horizontal_std_m"] = {"median": r(pct(hstd, 50)), "p95": r(p95)}
+        q["lane_level"] = bool(p95 <= LANE_LEVEL_STD)
+        if not q["lane_level"]:
+            q["warning"] = (f"95th-pct GNSS sigma {p95:.2f} m > {LANE_LEVEL_STD} m: the GNSS cross-track "
+                            "error is not lane-level ground truth (no RTK corrections?)")
+    return q
+
+
+def parse_window(text):
+    """'a-b' (s) -> (a, b), or None"""
+    if not text:
+        return None
+    a, b = text.split("-")
+    return float(a), float(b)
+
+
 def parse_sections(text):
     out = []
     for part in filter(None, (text or "").split(",")):
@@ -301,6 +348,45 @@ def compute(signals, reference=None, sections=(), coast_distance=5.0):
             P["detector_ms"] = {"median": r(pct(dms, 50), 1), "p95": r(pct(dms, 95), 1)}
     elif len(frames):
         P["path_availability_pct"] = r(100 * min(1.0, len(paths) / len(frames)), 1)
+    # loss of perception, as the controller sees it: no /lane/path newer than FRESH s. Measured
+    # over autonomous time (PACMod on, no override, moving or not: a car stopped because the lane
+    # is lost still counts); a bag with no PACMod data (manual drive, replay) uses the whole bag.
+    pt_all = np.array([p[0] for p in paths]) if paths else np.zeros(0)
+    idx = np.searchsorted(pt_all, grid, side="right") - 1
+    age = np.where(idx >= 0, grid - pt_all[np.maximum(idx, 0)], np.inf)
+    lost = age > FRESH
+    T["path_age_s"] = np.where(np.isfinite(age), age, np.nan)
+    T["lane_lost"] = lost.astype(int)
+    scope_auto = have_ctrl and auto.any()
+    scope = auto if scope_auto else np.ones(len(grid), bool)
+    if scope.any():
+        lm = lost & scope
+        step_m = v * dt
+        eps, cur = [], None                 # episodes: [start s, duration s, metres driven]
+        for i in range(len(grid)):
+            if lm[i]:
+                if cur is None:
+                    cur = [T["t"][i], 0.0, 0.0]
+                cur[1] += dt
+                cur[2] += step_m[i]
+            elif cur is not None:
+                eps.append(cur)
+                cur = None
+        if cur is not None:
+            eps.append(cur)
+        scope_m = float(np.sum(step_m[scope]))
+        lost_m = float(np.sum(step_m[lm]))
+        PL = {"scope": "autonomous" if scope_auto else "whole bag (no PACMod data)",
+              "scope_s": r(np.sum(scope) * dt, 1), "lost_s": r(np.sum(lm) * dt, 1),
+              "lost_time_pct": r(100 * np.sum(lm) / np.sum(scope), 1),
+              "scope_m": r(scope_m, 1), "lost_m": r(lost_m, 1),
+              "lost_distance_pct": r(100 * lost_m / scope_m, 1) if scope_m > 1 else None,
+              "episodes": len(eps),
+              "longest_s": r(max(e[1] for e in eps), 2) if eps else 0.0,
+              "longest_m": r(max(e[2] for e in eps), 2) if eps else 0.0,
+              "list": [[r(a, 1), r(b, 2), r(c, 2)] for a, b, c in eps if b >= 0.5 or c >= 1.0]}
+        S["perception_loss"] = PL
+
     if paths:
         pt = np.array([p[0] for p in paths])
         lat = np.array([np.nan if p[2] is None else p[2] for p in paths])
@@ -396,12 +482,16 @@ def compute(signals, reference=None, sections=(), coast_distance=5.0):
 
     # true cross-track error from GNSS vs a reference lap
     gt, gv = signals["gnss"]
+    q = gnss_quality(signals["gnss"])
+    if q:
+        S["gnss"] = q
     if reference is not None and len(gt):
+        reference = np.asarray(reference, float)[:, :2]
         origin = reference[0]
         ref = enu(reference, origin)
         keep = np.concatenate(([True], np.hypot(*np.diff(ref, axis=0).T) > 0.05))
         ref = ref[keep]
-        pos = enu(gv, origin)
+        pos = enu(np.asarray(gv, float)[:, :2], origin)
         true_xte = signed_distance_to_polyline(pos, ref)
         tx = sample((gt, list(true_xte)), grid, max_age=0.5)
         T["xte_gnss_m"] = tx
@@ -568,6 +658,9 @@ COMPARE = [
     ("perception", "path_availability_pct", None, "path availability (%)"),
     ("perception", "path_jump_at_5m_m", "p95", "path jump p95 (m)"),
     ("perception", "lane_gaps", "longest_m", "longest lane gap (m)"),
+    ("perception_loss", "lost_time_pct", None, "time without lane (%)"),
+    ("perception_loss", "lost_m", None, "distance without lane (m)"),
+    ("perception_loss", "longest_s", None, "longest lane loss (s)"),
     ("lateral", "all_driving", ("xte_camera_m", "rms"), "cross-track RMS, camera (m)"),
     ("lateral", "all_driving", ("xte_gnss_m", "rms"), "cross-track RMS, GNSS (m)"),
     ("lateral", "all_driving", ("heading_err_deg", "rms"), "heading error RMS (deg)"),
@@ -632,6 +725,9 @@ def main():
     a.add_argument("--model", default=None, help="ENet weights for --replay-detection enet")
     a.add_argument("--reference", default=None,
                    help="bag of a hand-driven, centred lap with /navsatfix: true cross-track error")
+    a.add_argument("--reference-window", default="",
+                   help='"a-b": use only s a..b (from the reference bag\'s start) as the reference lap, '
+                        "to leave out driving to and from the track")
     a.add_argument("--sections", default="", help='named windows in s from bag start, "name:a-b,name2:c-d"')
     a.add_argument("--coast-distance", type=float, default=5.0)
     c = sub.add_parser("compare")
@@ -648,7 +744,17 @@ def main():
         rs = load_bag(args.reference)
         if not len(rs["gnss"][1]):
             raise SystemExit(f"--reference {args.reference} has no /navsatfix")
-        ref = np.asarray(rs["gnss"][1], float)
+        rt = rs["gnss"][0] - bag_start(rs)
+        keep = np.ones(len(rt), bool)
+        win = parse_window(args.reference_window)
+        if win:
+            keep = (rt >= win[0]) & (rt <= win[1])
+            if keep.sum() < 2:
+                raise SystemExit(f"--reference-window {args.reference_window}: under 2 fixes in that window")
+        ref = np.asarray(rs["gnss"][1], float)[keep]
+        rq = gnss_quality((rs["gnss"][0][keep], list(ref)))
+        if rq and rq.get("warning"):
+            print("reference lap: " + rq["warning"])
     S, T = compute(signals, ref, parse_sections(args.sections), args.coast_distance)
     label = args.label or os.path.basename(os.path.normpath(args.bag))
     write_outputs(S, T, args.out, label)
