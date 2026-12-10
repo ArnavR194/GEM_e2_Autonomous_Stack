@@ -23,4 +23,5 @@ def test_corridor_follows_the_lane_path():
     assert abs(path_lateral_at(curve, 6.0) - 3.6) < 0.05
     c = path_lateral_at(curve, 8.0)
     assert classify_person(c - 0.3, c + 0.3, c, 1.3, 2.0) == (True, True)
-    assert classify_person(-0.3, 0.3, c, 1.3, 2.0) == (False, False)   # straight ahead, off the curve
+    # straight ahead, off the curve
+    assert classify_person(-0.3, 0.3, c, 1.3, 2.0) == (False, False)
