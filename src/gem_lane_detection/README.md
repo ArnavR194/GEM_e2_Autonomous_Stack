@@ -101,7 +101,25 @@ Caveats:
 | training | class weight 5, no augmentation | class weight 15 + Dice, flip/brightness/colour/blur augmentation (train split only) |
 | output | XTE / heading error printed | `nav_msgs/Path` waypoints + debug image |
 
-**`simple_enet_gray_track_v2.pth` (default for `detector:=enet`):** fine-tuned from
+**`simple_enet_gray_track_v3_night.pth` (default for `detector:=enet`, use it after dark):**
+v2 fine-tuned for 40 epochs on the same frames (`data/train_v2`) with half of the training
+frames re-lit as dusk / night (`--night-p 0.5`, `dataset.random_night`); best.pth is picked on
+the mean of day and night-relit val IoU (epoch 28: day 0.803, night 0.689). Held-out lap 2 of
+`e2_run2`, lane pixel IoU inside the BEV source region, the night columns re-lit by a separate
+renderer (`eval_night`: linear light, Poisson photon noise, headlight pool, auto-exposure; not
+the training augmentation):
+
+| detector | day | dusk | night + headlights | dark |
+|---|---|---|---|---|
+| classical | 0.619 | 0.044 | 0.045 | 0.029 |
+| `simple_enet_gray_track_v2.pth` | 0.622 | 0.620 | 0.141 | 0.000 |
+| `simple_enet_gray_track_v3_night.pth` | 0.635 | 0.634 | 0.603 | 0.446 |
+
+The classical detector's white-paint thresholds fail as soon as the light drops, so after dark
+launch with `detector:=enet`. These night numbers come from rendered frames; no night bag has
+been recorded yet. Record one and check before trusting it.
+
+**`simple_enet_gray_track_v2.pth`:** fine-tuned from
 `simple_enet_gray_track.pth` for 30 epochs on track_run_1 (239 corrected frames) plus lap 1 of
 `e2_run2` (270 auto-labelled frames, new track, low sun); best val lane IoU 0.81 (epoch 22).
 Lap 2 of `e2_run2` was held out completely:
@@ -142,6 +160,9 @@ python3 scripts/extract_bag_frames.py ~/bags/e2_run2 --out data/e2_run2 --every 
 python3 scripts/relabel.py --dataset_path data/e2_run2
 python3 scripts/train.py --data data/train_v2 --in-channels 1 \
     --init models/simple_enet_gray_track.pth --out data/ck_v2_gray
+# v3 (night): same data, half the frames re-lit as dusk / night; also validates on a night copy
+python3 scripts/train.py --data data/train_v2 --in-channels 1 --night-p 0.5 --epochs 40 \
+    --init models/simple_enet_gray_track_v2.pth --out data/ck_v3_night --runs data/runs/v3_night
 # 5. set model_path (and model_in_channels) in config/lane_detection.yaml, then compare end to end:
 python3 scripts/run_on_bag.py ../../ros_bags/track_run_1 --out /tmp/enet --detector enet \
     --model models/simple_enet_gray_track.pth --in-channels 1
@@ -174,6 +195,8 @@ use `review_masks.py`, or add a fixes file the same way.
 | radial glare | low sun washing out paint |
 | Gaussian noise, defocus / motion blur | sensor noise, turning at speed |
 | cutout boxes (mask unchanged) | pedestrians or cones over a line: forces use of context |
+| haze (contrast falls towards the horizon), vignetting | dusk haze, fogged windscreen, lens falloff |
+| `--night-p`: dusk / night re-lighting (`random_night`) | after dark: ambient x0.05-0.45 + darker gamma, headlight pool fading with distance, street / oncoming lights with bloom and road glow, washed-out sodium or blue tint, shot + read noise then auto-gain (noise amplified), long-exposure motion blur |
 
 **Dropout:** SimpleENet already has ENet's spatial dropout (0.01 in stage 1, 0.1 after).
 `--dropout` sets the later value. Raise it to 0.2–0.3 if train IoU climbs while val IoU stalls.

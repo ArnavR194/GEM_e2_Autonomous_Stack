@@ -113,11 +113,18 @@ def train(args):
 
     torch.manual_seed(SEED)
     # two views of the same files so only the training split is augmented
-    train_view = CaptureDataset(args.data, args.in_channels, augment=True, reviewed_only=args.reviewed_only)
+    train_view = CaptureDataset(args.data, args.in_channels, augment=True, reviewed_only=args.reviewed_only,
+                                night_p=args.night_p)
     val_view = CaptureDataset(args.data, args.in_channels, augment=False, reviewed_only=args.reviewed_only)
     train_idx, val_idx = train_view.time_split(1 - TRAIN_VAL_SPLIT)
     train_dataset = Subset(train_view, train_idx)
     val_dataset = Subset(val_view, val_idx)
+    # with night augmentation, best.pth is picked on the mean of day and (fixed) night-relit val IoU
+    night_val = None
+    if args.night_p > 0:
+        night_view = CaptureDataset(args.data, args.in_channels, augment=False,
+                                    reviewed_only=args.reviewed_only, night_eval=True)
+        night_val = Subset(night_view, val_idx)
     rich.print(f"{len(train_dataset)} train / {len(val_dataset)} val frames, "
                f"{args.in_channels}-channel input, device {DEVICE}")
 
@@ -125,6 +132,7 @@ def train(args):
                      persistent_workers=args.workers > 0)
     train_loader = DataLoader(train_dataset, shuffle=True, drop_last=True, **loader_kw)
     val_loader = DataLoader(val_dataset, shuffle=False, **loader_kw)
+    night_loader = DataLoader(night_val, shuffle=False, **loader_kw) if night_val else None
 
     model = SimpleENet(in_channels=args.in_channels, dropout=args.dropout)
     if args.init:
@@ -184,14 +192,27 @@ def train(args):
                       x.detach().cpu(), y.detach().cpu().unsqueeze(1), pred, step)
 
             avg_val_loss = val_loss / len(val_loader)
-            val_iou = inter / max(union, 1)
+            val_iou = day_iou = inter / max(union, 1)
+            night_iou = None
+            if night_loader is not None:
+                n_inter = n_union = 0
+                for (x, y) in night_loader:
+                    with torch.no_grad():
+                        p = torch.argmax(model(x.to(DEVICE)), dim=1) == 1
+                        t = y.to(DEVICE) == 1
+                        n_inter += (p & t).sum().item()
+                        n_union += (p | t).sum().item()
+                night_iou = n_inter / max(n_union, 1)
+                writer.add_scalar("IoU/val_lane_night", night_iou, step)
+                val_iou = (day_iou + night_iou) / 2
 
             writer.add_scalar("Loss/train", avg_train_loss, step)
             writer.add_scalar("Loss/val", avg_val_loss, step)
-            writer.add_scalar("IoU/val_lane", val_iou, step)
+            writer.add_scalar("IoU/val_lane", day_iou, step)
 
             rich.print(f"Epoch {epoch}: Avg Train Loss: {avg_train_loss:.4f} "
-                       f"Avg Val Loss: {avg_val_loss:.4f} Val lane IoU: {val_iou:.3f}")
+                       f"Avg Val Loss: {avg_val_loss:.4f} Val lane IoU: {day_iou:.3f}"
+                       + (f" night {night_iou:.3f}" if night_iou is not None else ""))
 
             if epoch % CHECKPOINT_EVERY == 0:
                 torch.save(model.state_dict(), os.path.join(args.out, f"epoch{epoch}.pth"))
@@ -214,6 +235,9 @@ if __name__ == '__main__':
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--dropout", type=float, default=0.1)
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--night-p", type=float, default=0.0,
+                    help="fraction of training frames re-lit as dusk/night (dataset.random_night); "
+                         "> 0 also validates on a night-relit copy and picks best.pth on day+night")
     ap.add_argument("--reviewed-only", action="store_true", help="train only on frames saved in review_masks.py")
     try:
         train(ap.parse_args())
