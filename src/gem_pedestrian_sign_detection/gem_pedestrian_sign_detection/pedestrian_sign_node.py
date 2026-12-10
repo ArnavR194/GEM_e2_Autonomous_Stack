@@ -335,10 +335,12 @@ class PedestrianSignNode(Node):
                 objects.append({
                     "kind": kind,
                     "track_id": track_id,
-                    "confidence": conf,
-                    "forward_m": forward_m,
+                    # plain Python types only: TF returns numpy floats, and json.dumps raised on a
+                    # numpy bool_ (node crashed -> stale detections -> FAILSAFE, car held at 0)
+                    "confidence": float(conf),
+                    "forward_m": None if forward_m is None else float(forward_m),
                     "in_path": bool(in_path),
-                    "relevant": relevant,
+                    "relevant": bool(relevant),
                 })
 
                 if vis is not None:

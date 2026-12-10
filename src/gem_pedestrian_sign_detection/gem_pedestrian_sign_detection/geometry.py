@@ -37,4 +37,6 @@ def classify_person(lat_min, lat_max, center, half_width, near_margin):
     in_path = hi > -half_width and lo < half_width
     reach = half_width + near_margin
     near_path = hi > -reach and lo < reach
-    return in_path, near_path
+    # plain bools: TF hands back numpy floats, and a numpy bool_ in the JSON payload
+    # crashed the node
+    return bool(in_path), bool(near_path)
