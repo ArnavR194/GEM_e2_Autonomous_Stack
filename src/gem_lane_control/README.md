@@ -159,6 +159,8 @@ vs ENet).
 
 ### Run-day checklist (cross-track error and loss of perception)
 
+Step-by-step commands for the car, with and without a GNSS reference lap: [run_day.md](run_day.md).
+
 1. **Sensors up with GNSS.** `export VEHICLE_NAME=e2` before `sensor_init`: it also starts the
    Septentrio driver, and without the variable it loads the e4 config.
 2. **Check that GNSS is good enough to be ground truth.** `ros2 topic hz /navsatfix` should show
