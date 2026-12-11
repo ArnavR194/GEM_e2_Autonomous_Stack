@@ -1,6 +1,6 @@
 # Stop-sign and pedestrian FSM
 
-This package implements the O4/O5 behavior described in [CONTEXT.md](../../CONTEXT.md).
+This package implements the project's O4/O5 behavior: stop for a stop sign or crossing pedestrians, then resume.
 The core runs without ROS, a GPU, or model weights. A ROS 2 node accepts tracked
 obstacles and the existing lane path / PACMod speed report, and publishes behavior
 requests for a future camera-following speed controller.
@@ -50,7 +50,7 @@ vehicle has actually stopped at the sign's stopping point.
 ## What the model and reported data must supply
 
 The existing SimpleENet/classical lane detector supplies `/lane/path`; its output
-does not identify stop signs or people. `CONTEXT.md` proposes a separate YOLO
+does not identify stop signs or people. The project plan uses a separate YOLO
 detector (COCO `person=0`, `stop sign=11`) with stereo depth. Inspect the actual
 training class names if using custom weights; do not assume those numeric IDs.
 
@@ -78,7 +78,7 @@ The obstacle adapter must:
    do not stamp old inference results with publication time. A failed inference or
    unavailable depth must not be converted into an empty successful frame.
 
-Existing reported sources, from the bag description in `CONTEXT.md`:
+Existing reported sources, from the recorded bags:
 
 | Source | Use |
 | --- | --- |
@@ -221,7 +221,7 @@ topics have no shared header and can arrive independently. The camera-following
 controller must consume the target, apply speed PID/braking, hold the brake at zero
 target, and reset throttle integral / inhibit kick-start while stopping. Maintain
 the existing joystick/PACMod override behavior. A zero target alone does not brake
-the car. Keep FORWARD during the stopped hold as planned in `CONTEXT.md`.
+the car. Keep FORWARD during the stopped hold as planned.
 
 The controller also needs its **own behavior-message watchdog**: brake when the
 decision stamp/receipt becomes stale, including if this node exits. A final stop
