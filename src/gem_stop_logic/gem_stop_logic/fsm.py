@@ -42,10 +42,19 @@ class Config:
     # last seen at most this far from the stop point, finish the approach on measured distance
     # travelled (speed report x dt) instead of waiting forever for it to reappear.
     sign_dead_reckon_m: float = 3.0
+    # After a served stop, no new sign stop until the car has driven this far (standoff + past
+    # the sign). The tracker can give the same sign a new ID after the stop; without this the car
+    # saw a 'new' sign at its stop point and stopped again, over and over.
+    sign_rearm_m: float = 6.0
     required_pedestrians: int = 2
     ped_exit_frames: int = 3
     ped_exit_confirm_s: float = 0.3
     corridor_clear_s: float = 0.7
+    # An entered person not seen at all for this long stops blocking the release. Last seen
+    # outside the path: they walked out of the camera view (people crossing close in front of the
+    # car do), counted as crossed. Last seen inside it (tracker lost them / new ID): not counted.
+    # Without this one lost track held the car forever, even after two real crossings.
+    ped_lost_s: float = 3.0
     input_timeout_s: float = 0.5
     # /lane/path may be older than input_timeout_s: when the lane is briefly lost the lane
     # controller keeps following the remembered path for a few metres (gem_lane_control
@@ -120,7 +129,9 @@ class _Sign:
 
 @dataclass
 class _Pedestrian:
+    last_seen: float
     blocking: bool = True
+    seen_outside: bool = False   # last observation was outside the path
     exit_since: Optional[float] = None
     exit_frames: int = 0
 
@@ -147,6 +158,7 @@ class StopLogic:
         self._pedestrians = {}
         self._crossed = set()
         self._clear_since = None
+        self._driven_since_served = None   # metres driven since the last served sign stop
 
     def step(self, *, now, frame, speed_mps, speed_stamp, lane_stamp):
         c = self.config
@@ -163,15 +175,24 @@ class StopLogic:
             dt = 0.0
         if frame is None:
             return self._fault('no detection frame')
+        lane_fault = None
         for name, stamp, timeout in [('detections', frame.stamp, c.input_timeout_s),
                                      ('speed', speed_stamp, c.input_timeout_s),
                                      ('lane path', lane_stamp, c.lane_timeout_s)]:
+            reason = None
             if not _finite_number(stamp):
-                return self._fault(f'missing/invalid {name} timestamp')
-            if now - stamp > timeout:
-                return self._fault(f'stale {name}')
-            if stamp - now > c.future_tolerance_s:
-                return self._fault(f'future {name} timestamp')
+                reason = f'missing/invalid {name} timestamp'
+            elif now - stamp > timeout:
+                reason = f'stale {name}'
+            elif stamp - now > c.future_tolerance_s:
+                reason = f'future {name} timestamp'
+            if reason is None:
+                continue
+            if name != 'lane path':
+                return self._fault(reason)
+            # People standing on the lane hide its lines: keep counting their crossings from the
+            # (fresh) detections, but stop and grant no hold/release time until the lane is back.
+            lane_fault = reason
         if not _finite_number(speed_mps):
             return self._fault('invalid vehicle speed')
         if self._last_frame is not None and frame.stamp < self._last_frame:
@@ -191,7 +212,13 @@ class StopLogic:
                     or not _finite_number(detection.confidence)
                     or not 0 <= detection.confidence <= 1):
                 return self._fault('invalid detection confidence/path flags')
-            if not detection.relevant or detection.confidence < c.confidence_threshold:
+            if detection.confidence < c.confidence_threshold:
+                continue
+            if not detection.relevant and not (
+                    detection.kind == 'person' and detection.track_id in self._pedestrians
+                    and _finite_number(detection.forward_m)):
+                # An entered pedestrian stays followed while walking away from the route, so
+                # their exit can still be confirmed.
                 continue
             if (not _finite_number(detection.forward_m)
                     or detection.forward_m < 0):
@@ -200,6 +227,8 @@ class StopLogic:
 
         if self._sign is not None:
             self._sign.travelled_m += abs(speed_mps) * dt
+        if self._driven_since_served is not None:
+            self._driven_since_served += abs(speed_mps) * dt
 
         if frame.stamp != self._last_frame:
             if (self._last_frame is not None
@@ -209,6 +238,10 @@ class StopLogic:
                 dt = 0.0
             self._last_frame = frame.stamp
             self._process_frame(frame.stamp, objects, speed_mps)
+
+        if lane_fault is not None:
+            self._reset_timers(keep_pedestrian_exits=True)
+            return self._decision(State.FAILSAFE, 0.0, lane_fault)
 
         # Maintain sign obligations even while pedestrians have priority.
         sign = self._sign
@@ -226,6 +259,7 @@ class StopLogic:
                     if now - sign.hold_since >= c.sign_hold_s:
                         self._served[sign.track_id] = (now, sign.last_seen)
                         self._sign = None
+                        self._driven_since_served = 0.0
             else:
                 sign.stopped_since = None
                 sign.hold_since = None
@@ -277,8 +311,10 @@ class StopLogic:
                   and stamp - last_seen >= c.sign_absent_s):
                 del self._served[track_id]
 
+        rearmed = (self._driven_since_served is None
+                   or self._driven_since_served >= c.sign_rearm_m)
         candidates = {k: d for k, d in signs.items()
-                      if d.forward_m <= c.detection_range_m and k not in self._served}
+                      if rearmed and d.forward_m <= c.detection_range_m and k not in self._served}
         for track_id in set(self._votes) | set(candidates):
             votes = self._votes.setdefault(track_id, deque(maxlen=c.sign_confirm_n))
             votes.append(track_id in candidates)
@@ -316,12 +352,16 @@ class StopLogic:
             if detection.in_path and (detection.forward_m <= c.detection_range_m
                                       or track_id in self._pedestrians):
                 self._pedestrian_encounter = True
-                ped = self._pedestrians.setdefault(track_id, _Pedestrian())
+                ped = self._pedestrians.setdefault(track_id, _Pedestrian(stamp))
+                ped.last_seen = stamp
+                ped.seen_outside = False
                 ped.blocking = True
                 ped.exit_since = None
                 ped.exit_frames = 0
             elif not detection.in_path and track_id in self._pedestrians:
                 ped = self._pedestrians[track_id]
+                ped.last_seen = stamp
+                ped.seen_outside = True
                 if ped.blocking:
                     if ped.exit_since is None:
                         ped.exit_since = stamp
@@ -340,6 +380,10 @@ class StopLogic:
             if track_id not in observed_people and ped.blocking:
                 ped.exit_since = None
                 ped.exit_frames = 0
+                if stamp - ped.last_seen >= c.ped_lost_s:
+                    ped.blocking = False
+                    if ped.seen_outside:
+                        self._crossed.add(track_id)   # walked out of view after leaving the path
 
     def _sign_remaining(self, sign, now):
         """Distance left to the stop point, or None if it is unknown.
@@ -356,12 +400,14 @@ class StopLogic:
             return sign.remaining_m - sign.travelled_m
         return None
 
-    def _reset_timers(self):
+    def _reset_timers(self, keep_pedestrian_exits=False):
         self._votes.clear()
         self._clear_since = None
         if self._sign is not None:
             self._sign.stopped_since = None
             self._sign.hold_since = None
+        if keep_pedestrian_exits:
+            return
         for ped in self._pedestrians.values():
             ped.exit_since = None
             ped.exit_frames = 0

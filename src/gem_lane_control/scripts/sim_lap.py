@@ -107,7 +107,7 @@ def load_cfg(pkg):
     return flat
 
 def run(pkg, overrides=None, seed=0, trigger_untouched=True, understeer=1.0, lat_bias=0.0,
-        noise=1.0, drop_rate=0.0, pull=None, rpt_sign=1.0, real_gaps=True, outlier_rate=0.01, empirical=True, enable_delay=0.0, start_min=0.25, gaps=((30.0, 0.8),), seconds=90.0, latency=0.12, verbose=False):
+        noise=1.0, drop_rate=0.0, pull=None, rpt_sign=1.0, real_gaps=True, outlier_rate=0.01, empirical=True, enable_delay=0.0, start_min=0.25, steer_rate_max=4.0, gaps=((30.0, 0.8),), seconds=90.0, latency=0.12, verbose=False):
     rng = np.random.default_rng(seed)
     cfg = load_cfg(pkg); cfg.update(overrides or {})
     Node.OVR = cfg
@@ -221,7 +221,8 @@ def run(pkg, overrides=None, seed=0, trigger_untouched=True, understeer=1.0, lat
         if sc is not None and enabled:
             tgt = math.degrees(sc.angular_position)
             step = (tgt - steer_wheel) * min(1.0, dt / 0.08)
-            lim = math.degrees(min(4.0, getattr(sc, 'angular_velocity_limit', 4.0) or 4.0)) * dt
+            # PACMod follows the commanded rate limit up to what the hardware does (steer_rate_max)
+            lim = math.degrees(min(steer_rate_max, getattr(sc, 'angular_velocity_limit', 4.0) or 4.0)) * dt
             steer_wheel += max(-lim, min(lim, step))
         if gc is not None and enabled and gc.command == 3 and brake_act > 0.5:
             gear = 3
@@ -240,10 +241,11 @@ def run(pkg, overrides=None, seed=0, trigger_untouched=True, understeer=1.0, lat
         x += v * math.cos(h) * dt; y += v * math.sin(h) * dt
         if k % 5 == 0:
             cmd_deg = math.degrees(sc.angular_position) if sc is not None else 0.0
-            hist.append((t, v, e, cmd_deg, acc, bcmd, S[idx], getattr(n, 'phase', '')))
+            hist.append((t, v, e, cmd_deg, acc, bcmd, S[idx], steer_wheel))
         T[0] = round(T[0] + dt, 6); k += 1
-    H = np.array([r[:7] for r in hist], dtype=float)
-    out = summarize(H, L, n, verbose)
+    H = np.array([r[:8] for r in hist], dtype=float)
+    out = summarize(H[:, :7], L, n, verbose)
+    out.update(turn_metrics(H))
     loop = [l for l, ss in PATHLEN if 66.0 < ss < 64.6 + 1.5 * math.pi * R5 - 2]
     out['loop_short'] = float(np.mean(np.array(loop) < 4.0)) if loop else float('nan')
     return out
@@ -253,6 +255,35 @@ def _steer2front(steer_deg):
     s = abs(steer_deg)
     f = 35.0 if s >= A * 35 ** 2 + B * 35 else (B - math.sqrt(B * B + 4 * A * s)) / (-2 * A)
     return f if steer_deg >= 0 else -f
+
+def turn_metrics(H):
+    """
+    How late the car turns into each curve of COURSE:
+      turn_lag_m   distance past the curve start where the real steering wheel first reaches half
+                   the angle the curve needs (negative = starts turning before the curve)
+      entry_out_m  worst offset to the OUTSIDE of the curve in its first 6 m
+    Averaged over the curves the car reached.
+    """
+    t, v, e, cmd, acc, brk, s, wheel = H.T
+    lags, outs, s0 = [], [], 0.0
+    for length, kappa in COURSE:
+        if kappa != 0.0 and s[-1] > s0 + 6.0:
+            need = _front2steer(math.degrees(math.atan(1.75 * abs(kappa))))
+            near = (s >= s0 - 6.0) & (s <= s0 + length)
+            hit = np.nonzero(near & (np.sign(kappa) * wheel >= 0.5 * need))[0]
+            if len(hit):
+                lags.append(s[hit[0]] - s0)
+            win = (s >= s0) & (s <= s0 + 6.0)
+            if win.any():
+                outs.append(float(np.max(-np.sign(kappa) * e[win])))
+        s0 += length
+    return dict(turn_lag_m=float(np.mean(lags)) if lags else float('nan'),
+                entry_out_m=float(np.mean(outs)) if outs else float('nan'))
+
+
+def _front2steer(f):
+    return -0.1084 * f * f + 21.775 * f
+
 
 def summarize(H, L, n, verbose):
     t, v, e, cmd, acc, brk, s = H.T
@@ -278,7 +309,8 @@ def summarize(H, L, n, verbose):
 def fmt(r):
     return (f"move {r['t_move']:5.2f}s wiggle {r['wiggle_deg']:6.0f}deg | rms {r['rms_e']:.2f} "
             f"max {r['max_e']:.2f} off>0.75 {100*r['off']:4.1f}% | v {r['vmean']:.2f} m/s "
-            f"lap {r['t_end']:5.1f}s dist {r['dist']:5.1f} stops {r['stops']} steer-rate {r['steer_rate']:.0f}deg/s")
+            f"lap {r['t_end']:5.1f}s dist {r['dist']:5.1f} stops {r['stops']} steer-rate {r['steer_rate']:.0f}deg/s"
+            + (f" | turn lag {r['turn_lag_m']:+.2f} m entry drift {r['entry_out_m']:.2f} m" if 'turn_lag_m' in r else ""))
 
 SCEN = {
     "nominal":        dict(),

@@ -56,7 +56,7 @@ def main():
     ap.add_argument("--every", type=int, default=5, help="write every Nth frame")
     ap.add_argument("--topic", default="/zed/zed_node/rgb/image_rect_color")
     ap.add_argument("--detector", choices=["classical", "enet"], default="classical")
-    ap.add_argument("--model", default=os.path.join(PKG_DIR, "models", "simple_enet_gray_track_v2.pth"))
+    ap.add_argument("--model", default=os.path.join(PKG_DIR, "models", "simple_enet_gray_track_v3_night.pth"))
     ap.add_argument("--in-channels", type=int, default=1)
     ap.add_argument("--bev-config", default=os.path.join(PKG_DIR, "config", "bev_config.json"))
     ap.add_argument("--lane-width", type=float, default=3.5)

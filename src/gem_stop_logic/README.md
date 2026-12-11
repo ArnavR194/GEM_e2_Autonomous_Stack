@@ -191,11 +191,22 @@ once per encounter; its reentry still blocks release. Additional people also
 block release. After the count is satisfied and all entered tracks have exited,
 the corridor must remain clear for another 0.7 s before resuming.
 
-A person who disappears inside the corridor leaves an unresolved obligation.
-There is intentionally no timeout that assumes they crossed. Resolve the
-tracking/visibility issue before resetting an encounter. Stable IDs are necessary
-for interpreting distinct tracks as distinct people; the FSM cannot repair tracker
-identity switches or establish personal identity from bounding boxes.
+An entered track that is not seen at all for `ped_lost_s` (3 s) stops blocking the
+release. If its last observation was **outside** the path it counts as crossed: people
+crossing close in front of the car leave the camera view within a few frames of
+leaving the corridor. If it was last seen **inside** the path (tracker dropped it or
+gave it a new ID) it is **not** counted. Before this, one lost track held the car
+forever, even after two real crossings. Stable IDs are still necessary for
+interpreting distinct tracks as distinct people; an ID switch mid-crossing can cost
+a crossing (the car then waits for another one) but no longer deadlocks it.
+
+A track that entered the path stays followed while it walks out of the detector's
+relevant zone (`relevant: false` but with a distance), so its exit is still confirmed.
+
+While the lane path is stale (people standing on the lane hide its lines), the
+state is `FAILSAFE` and the car stays stopped, but crossings are still counted from
+the fresh detections. Sign hold time and the clear interval only run once the lane
+path is back.
 
 ## ROS outputs and controller integration
 

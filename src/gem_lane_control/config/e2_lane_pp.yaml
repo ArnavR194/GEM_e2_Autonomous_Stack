@@ -6,9 +6,12 @@ lane_pure_pursuit:
     # e2 geometry: wheelbase from e2_pp.yaml; base_link is midway between the axles
     wheelbase: 1.75
     rear_axle_offset: 0.87
-    # 4.0: the shortest useful value (3 m camera blind zone + 0.87 m to the rear axle); lap sims
-    # calibrated on e2_run2 (sim_lap.py): rms offset 0.12 vs 0.17-0.24 m with 5.0
-    look_ahead: 4.0
+    # 4.5 (was 4.0): turning started late on the car. Lap sim (turn lag = distance into a curve
+    # before the wheel reaches half the curve's angle), with latency_compensation:
+    #   4.0: lag 0.43-0.47 m, rms 0.15-0.17 m | 4.5: lag 0.19-0.30 m, rms 0.19-0.22 m
+    #   5.0-6.0: on time or early but cuts inside by 0.1-0.35 m, rms 0.24-0.49 m
+    # try on the car with look_ahead:=X at launch
+    look_ahead: 4.5
     # the loops are limited by max_lat_accel anyway (5 m radius -> 2.2 m/s), so this sets the
     # straights. Previously 1.5, which the P-only PID never actually reached (~0.9 m/s on the car)
     desired_speed: 2.5
@@ -29,6 +32,12 @@ lane_pure_pursuit:
     # low-pass on the steering wheel command (s). On e2_run2 0.15 s halves the largest
     # frame-to-frame jumps from lane noise; it adds ~0.15 s of lag. 0 = off
     steer_filter_tau: 0.15
+    # move each new lane path forward by the car's motion since its image was taken (camera +
+    # detector latency): 0.13-0.16 m less turn lag in the lap sim, same rms
+    latency_compensation: true
+    # steering-wheel rate limit sent to PACMod (rad/s). 6-8 made no measurable difference in the
+    # lap sim even if the motor could follow, so it stays at gem_gnss_control's value
+    steer_rate_limit: 4.0
     # curve steering gain, learned in steady turns from the car's offset to the path. OFF: in lap
     # sims calibrated on e2_run2 it made the rms offset worse in 6 of 6 configurations, and a
     # camera offset makes it drift. 0.15 turns it on; watch /lane_control/steer_gain

@@ -4,7 +4,7 @@ lane_detection:
     # "classical" (white-paint threshold, no training needed) or "enet" (SimpleENet from MP1)
     detector: classical
     # default: models/simple_enet_gray_track_v3_night.pth (v2 + dusk/night augmentation; held-out lap 2
-    #   lane IoU day 0.635, rendered night with headlights 0.603, dark 0.446; trained on night_lane_model)
+    #   lane IoU day 0.635, rendered night with headlights 0.603, dark 0.446)
     # previous: models/simple_enet_gray_track_v2.pth (grayscale, track_run_1 + e2_run2 lap 1, val lane IoU 0.81;
     #   night with headlights 0.141, dark 0.000)
     # previous: models/simple_enet_gray_track.pth (track_run_1 only, val lane IoU 0.77)

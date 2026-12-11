@@ -136,7 +136,7 @@ def load_bag(bag, replay=None, model=None):
             from gem_lane_detection.model_utils import load_model, inference
             dev = torch.device("cuda" if torch.cuda.is_available() else
                                "mps" if torch.backends.mps.is_available() else "cpu")
-            net = load_model(model or os.path.join(det_dir, "models", "simple_enet_gray_track_v2.pth"), 1)
+            net = load_model(model or os.path.join(det_dir, "models", "simple_enet_gray_track_v3_night.pth"), 1)
             net = net.to(dev).eval()
             segment = lambda img: inference(net, img, dev)  # noqa: E731
         else:
